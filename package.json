@@ -1,0 +1,16 @@
+{
+  "name": "cs2-demo-upgrade",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "bun check",
+	"format": "bun fmt \"./**/*.ts\""
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  }
+}
