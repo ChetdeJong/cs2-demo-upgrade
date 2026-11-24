@@ -1,13 +1,10 @@
 use crate::demo::frame::{Frame, HEADER_LEN, MAGIC, frame_header};
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
 use std::io::{Seek, SeekFrom, Write};
 
 fn compress_snappy(data: &[u8]) -> Result<Vec<u8>> {
 	snap::raw::Encoder::new().compress_vec(data).context("snappy compress")
-}
-
-pub fn stored_payload(compressed: bool, data: Vec<u8>) -> Result<Vec<u8>> {
-	if compressed { compress_snappy(&data) } else { Ok(data) }
 }
 
 pub struct DemoWriter<W: Write + Seek> {
@@ -16,7 +13,6 @@ pub struct DemoWriter<W: Write + Seek> {
 	// Pairs of (source header offset, written offset in output) for file_info and spawn_groups.
 	targets: [(u32, Option<u64>); 2],
 	header_buf: Vec<u8>,
-	pub frames_written: usize,
 }
 
 impl<W: Write + Seek> DemoWriter<W> {
@@ -28,7 +24,6 @@ impl<W: Write + Seek> DemoWriter<W> {
 			pos: HEADER_LEN as u64,
 			targets: [(file_info_offset, None), (spawn_groups_offset, None)],
 			header_buf: Vec::with_capacity(16),
-			frames_written: 0,
 		})
 	}
 
@@ -40,17 +35,12 @@ impl<W: Write + Seek> DemoWriter<W> {
 				}
 			}
 		}
-		self.frames_written += 1;
 	}
 
 	pub fn copy(&mut self, frame: &Frame<'_>) -> Result<()> {
-		self.copy_bytes(frame.offset, frame.bytes)
-	}
-
-	pub fn copy_bytes(&mut self, origin: usize, bytes: &[u8]) -> Result<()> {
-		self.record(Some(origin));
-		self.out.write_all(bytes)?;
-		self.pos += bytes.len() as u64;
+		self.record(Some(frame.offset));
+		self.out.write_all(frame.bytes)?;
+		self.pos += frame.bytes.len() as u64;
 		Ok(())
 	}
 
@@ -62,38 +52,16 @@ impl<W: Write + Seek> DemoWriter<W> {
 		tick: u32,
 		data: &[u8],
 	) -> Result<()> {
-		self.write_from(source.map(|f| f.offset), cmd, compressed, tick, data)
-	}
-
-	pub fn write_from(
-		&mut self,
-		origin: Option<usize>,
-		cmd: u32,
-		compressed: bool,
-		tick: u32,
-		data: &[u8],
-	) -> Result<()> {
-		if compressed {
-			let payload = compress_snappy(data)?;
-			self.write_stored(origin, cmd, compressed, tick, &payload)
+		let payload: Cow<'_, [u8]> = if compressed {
+			Cow::Owned(compress_snappy(data)?)
 		} else {
-			self.write_stored(origin, cmd, compressed, tick, data)
-		}
-	}
-
-	pub fn write_stored(
-		&mut self,
-		origin: Option<usize>,
-		cmd: u32,
-		compressed: bool,
-		tick: u32,
-		payload: &[u8],
-	) -> Result<()> {
-		self.record(origin);
+			Cow::Borrowed(data)
+		};
+		self.record(source.map(|f| f.offset));
 		self.header_buf.clear();
 		frame_header(&mut self.header_buf, cmd, compressed, tick, payload.len());
 		self.out.write_all(&self.header_buf)?;
-		self.out.write_all(payload)?;
+		self.out.write_all(&payload)?;
 		self.pos += (self.header_buf.len() + payload.len()) as u64;
 		Ok(())
 	}

@@ -3,11 +3,11 @@ use anyhow::{Context, Result, ensure};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-pub const KEY_HISTORY: usize = 32;
+const KEY_HISTORY: usize = 32;
 const MAX_KEY: usize = 4096;
 
 // Engine (`CNetworkStringTableClient::ParseUpdate`) adds delta + 2 on non-sequential indices.
-pub const JUMP_BASE: i32 = 2;
+const JUMP_BASE: i32 = 2;
 
 #[derive(Clone, Debug)]
 pub struct TableFormat {
@@ -124,11 +124,12 @@ fn read_cstring(reader: &mut BitReader<'_>) -> Result<Vec<u8>> {
 }
 
 pub fn decode(data: &[u8], count: i32, fmt: &TableFormat) -> Result<Update> {
+	ensure!(count >= 0, "{}: negative entry count {count}", fmt.name);
 	let mut reader = BitReader::new(data);
 	let mut index = -1i32;
 	let mut history = History::default();
 	// Cap pre-allocation by bit count so a corrupt `count` cannot OOM before overrun fails.
-	let mut entries = Vec::with_capacity((count.max(0) as usize).min(data.len() * 8));
+	let mut entries = Vec::with_capacity((count as usize).min(data.len() * 8));
 
 	for n in 0..count {
 		let ctx = || format!("{} entry {n}", fmt.name);
@@ -233,6 +234,10 @@ pub fn encode(update: &Update, fmt: &TableFormat) -> Result<Vec<u8>> {
 				writer.write_bit(true);
 				match key.history {
 					Some((pos, len)) => {
+						ensure!(
+							pos < KEY_HISTORY as u32 && len < 32,
+							"key history ({pos}, {len}) exceeds 5-bit encoding"
+						);
 						let base = history.prefix(pos, len).context("key history reference out of range")?;
 						ensure!(
 							key.full.len() == base.len() + key.suffix.len()
@@ -260,6 +265,11 @@ pub fn encode(update: &Update, fmt: &TableFormat) -> Result<Vec<u8>> {
 			Some(Value::Fixed(bytes)) => {
 				ensure!(fmt.fixed_size, "fixed-size value in a sized table");
 				let bits = usize::try_from(fmt.size_bits).context("negative fixed size_bits")?;
+				ensure!(
+					bytes.len() * 8 >= bits,
+					"fixed-size value has {} bits, expected at least {bits}",
+					bytes.len() * 8
+				);
 				writer.write_bit(true);
 				writer.copy_bits(bytes, 0, bits);
 			}

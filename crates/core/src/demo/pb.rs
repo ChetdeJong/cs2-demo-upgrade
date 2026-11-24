@@ -43,6 +43,18 @@ impl Value<'_> {
 			Self::Fixed32(_) => FIXED32,
 		}
 	}
+
+	fn write(&self, out: &mut Vec<u8>) {
+		match *self {
+			Self::Varint(v) => write_varint(out, v),
+			Self::Fixed64(v) => out.extend_from_slice(&v.to_le_bytes()),
+			Self::Len(b) => {
+				write_varint(out, b.len() as u64);
+				out.extend_from_slice(b);
+			}
+			Self::Fixed32(v) => out.extend_from_slice(&v.to_le_bytes()),
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +101,7 @@ impl<'a> Fields<'a> {
 		let start = self.pos;
 		let key = read_varint(self.bytes, &mut self.pos).context("truncated protobuf tag")?;
 		let number = u32::try_from(key >> 3).context("protobuf field number out of range")?;
+		ensure!(number != 0, "protobuf field number 0 is invalid");
 
 		let take_slice = |pos: &mut usize, n: usize| -> Result<&'a [u8]> {
 			ensure!(self.bytes.len() - *pos >= n, "truncated field {number}");
@@ -174,9 +187,13 @@ pub fn write_tag(out: &mut Vec<u8>, number: u32, wire: u8) {
 	write_varint(out, (u64::from(number) << 3) | u64::from(wire));
 }
 
+pub fn write_field(out: &mut Vec<u8>, number: u32, value: Value<'_>) {
+	write_tag(out, number, value.wire());
+	value.write(out);
+}
+
 pub fn write_varint_field(out: &mut Vec<u8>, number: u32, value: u64) {
-	write_tag(out, number, VARINT);
-	write_varint(out, value);
+	write_field(out, number, Value::Varint(value));
 }
 
 // Protobuf stores negative int32 values sign-extended to 64-bit two's complement.
@@ -185,14 +202,11 @@ pub fn write_int32_field(out: &mut Vec<u8>, number: u32, value: i32) {
 }
 
 pub fn write_fixed64_field(out: &mut Vec<u8>, number: u32, value: u64) {
-	write_tag(out, number, FIXED64);
-	out.extend_from_slice(&value.to_le_bytes());
+	write_field(out, number, Value::Fixed64(value));
 }
 
 pub fn write_bytes_field(out: &mut Vec<u8>, number: u32, value: &[u8]) {
-	write_tag(out, number, LEN);
-	write_varint(out, value.len() as u64);
-	out.extend_from_slice(value);
+	write_field(out, number, Value::Len(value));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,18 +230,6 @@ impl<'a> Edit<'a> {
 			number,
 			value: Value::Len(value),
 			replaced: 0,
-		}
-	}
-
-	fn write_value(&self, out: &mut Vec<u8>) {
-		match self.value {
-			Value::Varint(v) => write_varint(out, v),
-			Value::Fixed64(v) => out.extend_from_slice(&v.to_le_bytes()),
-			Value::Len(b) => {
-				write_varint(out, b.len() as u64);
-				out.extend_from_slice(b);
-			}
-			Value::Fixed32(v) => out.extend_from_slice(&v.to_le_bytes()),
 		}
 	}
 }
@@ -265,8 +267,7 @@ pub fn set_fields(bytes: &[u8], edits: &mut [Edit<'_>]) -> Result<Vec<u8>> {
 				field.number,
 				field.value.wire()
 			);
-			write_tag(&mut out, field.number, expected_wire);
-			edit.write_value(&mut out);
+			write_field(&mut out, field.number, edit.value);
 			edit.replaced += 1;
 		} else {
 			out.extend_from_slice(field.raw);

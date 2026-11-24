@@ -90,7 +90,7 @@ impl<'a> Frame<'a> {
 	}
 }
 
-pub fn frame_header(out: &mut Vec<u8>, cmd: u32, compressed: bool, tick: u32, size: usize) {
+pub(crate) fn frame_header(out: &mut Vec<u8>, cmd: u32, compressed: bool, tick: u32, size: usize) {
 	let stored_cmd = cmd | if compressed { cmd::COMPRESSED } else { 0 };
 	write_varint(out, u64::from(stored_cmd));
 	write_varint(out, u64::from(tick));
@@ -98,7 +98,6 @@ pub fn frame_header(out: &mut Vec<u8>, cmd: u32, compressed: bool, tick: u32, si
 }
 
 pub struct Demo<'a> {
-	pub data: &'a [u8],
 	pub file_info_offset: u32,
 	pub spawn_groups_offset: u32,
 	pub frames: Vec<Frame<'a>>,
@@ -146,7 +145,6 @@ impl<'a> Demo<'a> {
 		}
 
 		Ok(Self {
-			data,
 			file_info_offset,
 			spawn_groups_offset,
 			frames,

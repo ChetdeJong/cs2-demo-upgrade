@@ -111,18 +111,6 @@ pub fn split(data: &[u8]) -> Result<Stream> {
 }
 
 pub fn join(stream: &Stream) -> Vec<u8> {
-	join_with(stream).0
-}
-
-// Updates `stream`'s trailing padding to match what `split` reads back from the encoded bytes.
-pub fn join_settled(stream: &mut Stream) -> Vec<u8> {
-	let (bytes, (pad_bits, pad_len)) = join_with(stream);
-	stream.pad_bits = pad_bits;
-	stream.pad_len = pad_len;
-	bytes
-}
-
-fn join_with(stream: &Stream) -> (Vec<u8>, (u32, u32)) {
 	let capacity = stream.messages.iter().map(|m| m.payload.len() + 6).sum();
 	let mut writer = BitWriter::with_capacity(capacity);
 	for msg in &stream.messages {
@@ -132,12 +120,8 @@ fn join_with(stream: &Stream) -> (Vec<u8>, (u32, u32)) {
 	}
 
 	// Preserve recorded padding bits only when they still terminate on a byte boundary.
-	let used = writer.bits_written();
-	let pad = if (used + stream.pad_len as usize).is_multiple_of(8) {
+	if (writer.bits_written() + stream.pad_len as usize).is_multiple_of(8) {
 		writer.write_bits(stream.pad_bits, stream.pad_len);
-		(stream.pad_bits, stream.pad_len)
-	} else {
-		(0, ((8 - used % 8) % 8) as u32)
-	};
-	(writer.finish(), pad)
+	}
+	writer.finish()
 }

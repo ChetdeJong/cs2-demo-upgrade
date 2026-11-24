@@ -147,8 +147,6 @@ fn check_shape(bytes: &[u8], shape: Shape) -> Result<()> {
 			(Message(inner), Value::Len(m)) => {
 				check_shape(m, inner).with_context(|| format!("field {}", field.number))?;
 			}
-			// Repeated scalar fields may also be wire-packed.
-			(Varint | Fixed32, Value::Len(_)) => {}
 			_ => bail!("field {} has wrong wire type ({})", field.number, field.value.wire()),
 		}
 	}
@@ -173,7 +171,7 @@ fn int32_field(bytes: &[u8], number: u32) -> Result<Option<i32>> {
 	Ok(pb::get_varint(bytes, number)?.map(pb::int32))
 }
 
-pub fn inspect(frame: &Frame<'_>, data: &[u8], stream: Option<Result<&Stream, &anyhow::Error>>) -> Report {
+fn inspect(frame: &Frame<'_>, data: &[u8], stream: Option<Result<&Stream, &anyhow::Error>>) -> Report {
 	let mut report = Report::default();
 	if let Some(shape) = frame_shape(frame.cmd)
 		&& let Err(err) = check_shape(data, shape)
@@ -183,10 +181,10 @@ pub fn inspect(frame: &Frame<'_>, data: &[u8], stream: Option<Result<&Stream, &a
 	}
 
 	if frame.cmd == cmd::FILE_HEADER {
-		report.header_protocol = int32_field(data, field::FILE_HEADER_PATCH_VERSION)
-			.ok()
-			.flatten()
-			.or(Some(0));
+		match int32_field(data, field::FILE_HEADER_PATCH_VERSION) {
+			Ok(version) => report.header_protocol = Some(version.unwrap_or(0)),
+			Err(err) => report.error(format!("{}: DEM_FileHeader: {err:#}", frame.describe())),
+		}
 	}
 
 	let Some(stream) = stream.filter(|_| packet::carries_messages(frame.cmd)) else {
@@ -213,12 +211,12 @@ pub fn inspect(frame: &Frame<'_>, data: &[u8], stream: Option<Result<&Stream, &a
 	report
 }
 
-pub struct Checker {
+struct Checker {
 	report: Report,
 }
 
 impl Checker {
-	pub fn new(demo: &Demo<'_>) -> Self {
+	fn new(demo: &Demo<'_>) -> Self {
 		let mut report = Report {
 			frames: demo.frames.len(),
 			..Default::default()
@@ -261,21 +259,22 @@ impl Checker {
 		Self { report }
 	}
 
-	pub fn frame_error(&mut self, frame: &Frame<'_>, err: &anyhow::Error) {
+	fn frame_error(&mut self, frame: &Frame<'_>, err: &anyhow::Error) {
 		self.report.error(format!("{}: {err:#}", frame.describe()));
 	}
 
-	pub fn add(&mut self, found: Report) {
+	fn add(&mut self, found: Report) {
 		self.report.packets += found.packets;
 		self.report.messages += found.messages;
 		self.report.header_protocol = found.header_protocol.or(self.report.header_protocol);
 		self.report.server_info_protocol = found.server_info_protocol.or(self.report.server_info_protocol);
+		self.report.warnings.extend(found.warnings);
 		for err in found.errors {
 			self.report.error(err);
 		}
 	}
 
-	pub fn finish(mut self) -> Report {
+	fn finish(mut self) -> Report {
 		if self.report.header_protocol.is_none() {
 			self.report.error("no DEM_FileHeader".into());
 		}

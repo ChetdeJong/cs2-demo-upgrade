@@ -9,4 +9,4 @@ pub mod writer;
 
 pub use frame::{Demo, Frame, cmd};
 pub use netmsg::{NetMessage, Stream};
-pub use writer::{DemoWriter, stored_payload};
+pub use writer::DemoWriter;
