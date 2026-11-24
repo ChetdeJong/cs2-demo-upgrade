@@ -1,4 +1,4 @@
-use crate::codec::{self, Bits, Command, Decoded, EntityClasses, Entry, FieldValue, Path, Schema};
+use crate::codec::{Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema};
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::port_14089::weapon_anim::WeaponState;
 use crate::convert::schema_map::{FastMap, NamedSchema};
@@ -16,19 +16,6 @@ const GE_FIRE_BULLETS: u32 = 452;
 const FIRE_BULLETS_SOUND_TYPE_TAG: u32 = 10;
 const OLD_SILENCED_SOUND_TYPE: u64 = 10;
 const NEW_SILENCED_SOUND_TYPE: u64 = 9;
-
-// `CSVCMsg_PacketEntities` field tags used for decoding entity streams.
-pub const PE_UPDATED_ENTRIES: u32 = 2;
-pub const PE_ENTITY_DATA: u32 = 7;
-pub const PE_SERIALIZED_ENTITIES: u32 = 13;
-pub const PE_HAS_PVS_VIS_BITS: u32 = 16;
-
-pub fn decode_packet_entities(schema: &Schema, classes: &mut EntityClasses, payload: &[u8]) -> Result<Decoded> {
-	let data = pb::get_bytes(payload, PE_ENTITY_DATA)?.unwrap_or_default();
-	let updated_entries = pb::get_varint(payload, PE_UPDATED_ENTRIES)?.map_or(0, pb::int32);
-	let has_pvs = pb::get_varint(payload, PE_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
-	codec::decode_entity_data(schema, classes, data, updated_entries, has_pvs)
-}
 
 pub fn patch_silenced_shot(message: &NetMessage) -> Result<Option<Vec<u8>>> {
 	if message.msg_type == GE_FIRE_BULLETS
@@ -191,8 +178,12 @@ impl<'a, 'd> EntityCreateHistory<'a, 'd> {
 				if message.msg_type != msg::SVC_PACKET_ENTITIES {
 					continue;
 				}
-				let decoded = decode_packet_entities(self.source_schema, &mut self.lookahead_classes, &message.payload)
-					.with_context(|| frame.describe())?;
+				let decoded = field_ops::decode_packet_entities(
+					self.source_schema,
+					&mut self.lookahead_classes,
+					&message.payload,
+				)
+				.with_context(|| frame.describe())?;
 				for entry in &decoded.entries {
 					if let Command::Create { class_id, .. } = entry.command {
 						self.creates_by_entity

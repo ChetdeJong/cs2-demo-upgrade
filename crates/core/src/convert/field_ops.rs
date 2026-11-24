@@ -1,8 +1,17 @@
-use crate::codec::{Bits, Command, Entry, FieldValue, Path, Schema, Value};
+use crate::codec::{self, Bits, Command, Decoded, EntityClasses, Entry, FieldValue, Path, Schema, Value};
+use crate::demo::packet::field;
+use crate::demo::pb;
 use anyhow::{Result, bail};
 
 const INVALID_ENTITY_HANDLE: u64 = 0xFF_FFFF;
 const ENTITY_INDEX_MASK: u32 = 0x3FFF;
+
+pub fn decode_packet_entities(schema: &Schema, classes: &mut EntityClasses, payload: &[u8]) -> Result<Decoded> {
+	let data = pb::get_bytes(payload, field::PACKET_ENTITIES_ENTITY_DATA)?.unwrap_or_default();
+	let updated_entries = pb::get_varint(payload, field::PACKET_ENTITIES_UPDATED_ENTRIES)?.map_or(0, pb::int32);
+	let has_pvs = pb::get_varint(payload, field::PACKET_ENTITIES_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
+	codec::decode_entity_data(schema, classes, data, updated_entries, has_pvs)
+}
 
 pub fn read_varint(bits: &Bits, max_bytes: usize) -> u64 {
 	let mut out = 0u64;

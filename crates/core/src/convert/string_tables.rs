@@ -40,6 +40,89 @@ fn parse_table_format(payload: &[u8]) -> Result<TableFormat> {
 	})
 }
 
+fn decode_create_data(payload: &[u8]) -> Result<(Vec<u8>, i32, bool)> {
+	let compressed = read_i32(payload, create_tag::DATA_COMPRESSED)? != 0;
+	let raw = pb::get_bytes(payload, create_tag::STRING_DATA)?.unwrap_or_default();
+	let data = if compressed {
+		snap::raw::Decoder::new()
+			.decompress_vec(raw)
+			.context("snappy string table")?
+	} else {
+		raw.to_vec()
+	};
+	let count = read_i32(payload, create_tag::NUM_ENTRIES)?;
+	Ok((data, count, compressed))
+}
+
+pub enum BaselineEvent<'a> {
+	Cleared,
+	Entry { key: &'a [u8], data: &'a [u8] },
+}
+
+// Follows live `instancebaseline` string-table messages without rewriting them.
+#[derive(Default)]
+pub struct BaselineObserver {
+	tables: Vec<TableFormat>,
+}
+
+impl BaselineObserver {
+	pub fn observe_message(
+		&mut self,
+		message: &NetMessage,
+		mut on_event: impl FnMut(BaselineEvent<'_>) -> Result<()>,
+	) -> Result<()> {
+		match message.msg_type {
+			msg::SVC_CLEAR_ALL_STRING_TABLES => {
+				self.tables.clear();
+				on_event(BaselineEvent::Cleared)?;
+			}
+			msg::SVC_CREATE_STRING_TABLE => {
+				let format = parse_table_format(&message.payload)?;
+				if format.name == INSTANCE_BASELINE_TABLE {
+					let (data, count, _) = decode_create_data(&message.payload)?;
+					Self::emit_entries(&data, count, &format, &mut on_event)?;
+				}
+				self.tables.push(format);
+			}
+			msg::SVC_UPDATE_STRING_TABLE => {
+				let table_id = read_i32(&message.payload, update_tag::TABLE_ID)?;
+				let format = usize::try_from(table_id)
+					.ok()
+					.and_then(|id| self.tables.get(id))
+					.context("update of unknown string table")?
+					.clone();
+				if format.name == INSTANCE_BASELINE_TABLE {
+					let data = pb::get_bytes(&message.payload, update_tag::STRING_DATA)?.unwrap_or_default();
+					let count = read_i32(&message.payload, update_tag::NUM_CHANGED_ENTRIES)?;
+					Self::emit_entries(data, count, &format, &mut on_event)?;
+				}
+			}
+			_ => {}
+		}
+		Ok(())
+	}
+
+	fn emit_entries(
+		data: &[u8],
+		count: i32,
+		format: &TableFormat,
+		on_event: &mut impl FnMut(BaselineEvent<'_>) -> Result<()>,
+	) -> Result<()> {
+		let update = stringtable::decode(data, count, format)?;
+		for entry in &update.entries {
+			let (Some(key), Some(val)) = (&entry.key, &entry.value) else {
+				continue;
+			};
+			let data = val.data()?;
+			on_event(BaselineEvent::Entry {
+				key: &key.full,
+				data: &data,
+			})?;
+		}
+		Ok(())
+	}
+}
+
 pub enum BaselineDecision {
 	Drop,
 	Replace { key: Vec<u8>, data: Vec<u8> },
@@ -71,16 +154,7 @@ impl BaselineRewriter {
 					return Ok(None);
 				}
 
-				let compressed = read_i32(&message.payload, create_tag::DATA_COMPRESSED)? != 0;
-				let raw = pb::get_bytes(&message.payload, create_tag::STRING_DATA)?.unwrap_or_default();
-				let decoded_bytes = if compressed {
-					snap::raw::Decoder::new()
-						.decompress_vec(raw)
-						.context("snappy string table")?
-				} else {
-					raw.to_vec()
-				};
-				let count = read_i32(&message.payload, create_tag::NUM_ENTRIES)?;
+				let (decoded_bytes, count, compressed) = decode_create_data(&message.payload)?;
 
 				let (stream, kept_count, removed_count) =
 					self.rewrite_stream(&decoded_bytes, count, &format, &mut transform)?;
@@ -99,9 +173,9 @@ impl BaselineRewriter {
 			}
 			msg::SVC_UPDATE_STRING_TABLE => {
 				let table_id = read_i32(&message.payload, update_tag::TABLE_ID)?;
-				let format = self
-					.tables
-					.get(table_id as usize)
+				let format = usize::try_from(table_id)
+					.ok()
+					.and_then(|id| self.tables.get(id))
 					.context("update of unknown string table")?
 					.clone();
 				if format.name != INSTANCE_BASELINE_TABLE {

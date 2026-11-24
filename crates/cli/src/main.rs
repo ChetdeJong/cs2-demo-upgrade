@@ -2,11 +2,11 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use cs2_demo_upgrade_core::convert::Progress;
 use cs2_demo_upgrade_core::convert::port_14089::{self, AnimationFrames};
-use cs2_demo_upgrade_core::demo::packet::field;
-use cs2_demo_upgrade_core::demo::{self, Demo, cmd, pb, verify};
+use cs2_demo_upgrade_core::convert::port_14130;
+use cs2_demo_upgrade_core::demo::{self, Demo, verify};
 use memmap2::Mmap;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Cursor};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,24 +19,35 @@ const VERSION: &str = concat!(
 	"There is NO WARRANTY, to the extent permitted by law."
 );
 
-const SUPPORTED_PATCHES: RangeInclusive<i32> = 13948..=14088;
+const SUPPORTED_PATCHES: RangeInclusive<i32> = port_14089::SOURCE_FIRST..=port_14130::SOURCE_LAST;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Target {
 	#[value(name = "14089")]
 	V14089,
+	#[value(name = "14130")]
+	V14130,
 }
 
 impl Target {
 	fn suffix(self) -> &'static str {
 		match self {
 			Self::V14089 => "14089",
+			Self::V14130 => "14130",
 		}
 	}
 
 	fn patch(self) -> u32 {
 		match self {
 			Self::V14089 => port_14089::TARGET_PATCH,
+			Self::V14130 => port_14130::TARGET_PATCH,
+		}
+	}
+
+	fn source_patches(self) -> RangeInclusive<i32> {
+		match self {
+			Self::V14089 => port_14089::SOURCE_FIRST..=port_14089::SOURCE_LAST,
+			Self::V14130 => port_14089::SOURCE_FIRST..=port_14130::SOURCE_LAST,
 		}
 	}
 }
@@ -65,20 +76,14 @@ struct PortOutcome {
 	bytes_out: u64,
 	verbose_lines: Vec<String>,
 	warnings: Vec<String>,
+	// Intermediate 14089 buffer retained for post-write check when chaining pre-14089 -> 14089 -> 14130.
+	intermediate_14089: Option<Vec<u8>>,
 }
 
 fn map_file(path: &Path) -> Result<Mmap> {
 	let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
 	// SAFETY: read-only mapping; this tool never mutates its input file.
 	unsafe { Mmap::map(&file) }.with_context(|| format!("map {}", path.display()))
-}
-
-fn read_patch_version(demo: &Demo<'_>) -> Result<i32> {
-	let header = demo
-		.first(cmd::FILE_HEADER)
-		.context("demo has no DEM_FileHeader")?
-		.data()?;
-	Ok(pb::get_varint(&header, field::FILE_HEADER_PATCH_VERSION)?.map_or(0, pb::int32))
 }
 
 fn default_output_path(input: &Path, suffix: &str) -> PathBuf {
@@ -125,20 +130,13 @@ fn run_verify(path: &Path) -> Result<()> {
 	Ok(())
 }
 
-fn run_port_14089(
-	demo: &Demo<'_>,
-	writer: BufWriter<File>,
-	on_progress: &mut dyn FnMut(Progress),
-) -> Result<PortOutcome> {
-	let (writer, report) = port_14089::run(demo, writer, AnimationFrames::Kept, on_progress)?;
-	drop(writer);
-
+fn format_14089_stats(report: &port_14089::Report) -> (Vec<String>, Vec<String>) {
 	let removed_entities: u64 = report.entities_removed.values().sum();
 	let dropped_fields: u64 = report.fields_dropped.values().sum();
 	let states_written: u64 = report.states_written.values().sum();
 	let verbose_lines = vec![
 		format!(
-			"frames {}, fields copied {}, requantised {}, dropped {}, models remapped {}, manifest +{}",
+			"port14089: frames {}, fields copied {}, requantised {}, dropped {}, models remapped {}, manifest +{}",
 			report.frames,
 			report.fields_copied,
 			report.fields_requantised,
@@ -147,7 +145,7 @@ fn run_port_14089(
 			report.manifest_added
 		),
 		format!(
-			"removed: {} entities, {} baselines, {} animation frames; weapon states written: {}",
+			"port14089: removed {} entities, {} baselines, {} animation frames; weapon states written: {}",
 			removed_entities, report.baselines_removed, report.animation_frames_removed, states_written
 		),
 	];
@@ -158,28 +156,90 @@ fn run_port_14089(
 			report.unknown_pawn_models
 		));
 	}
+	(verbose_lines, warnings)
+}
 
+fn format_14130_stats(report: &port_14130::Report) -> String {
+	format!(
+		"port14130: frames {}, models replaced {}, models injected {}",
+		report.frames, report.models_replaced, report.models_injected
+	)
+}
+
+fn run_port_14089(
+	demo: &Demo<'_>,
+	writer: BufWriter<File>,
+	on_progress: &mut dyn FnMut(Progress),
+) -> Result<PortOutcome> {
+	let (writer, report) = port_14089::run(demo, writer, AnimationFrames::Kept, on_progress)?;
+	drop(writer);
+	let (verbose_lines, warnings) = format_14089_stats(&report);
 	Ok(PortOutcome {
 		bytes_out: report.bytes_out,
 		verbose_lines,
 		warnings,
+		intermediate_14089: None,
 	})
+}
+
+fn run_port_14130(
+	demo: &Demo<'_>,
+	patch_from: i32,
+	writer: BufWriter<File>,
+	on_progress: &mut dyn FnMut(Progress),
+) -> Result<PortOutcome> {
+	if patch_from < port_14130::SOURCE_FIRST {
+		let (mid_cursor, report_14089) =
+			port_14089::run(demo, Cursor::new(Vec::new()), AnimationFrames::Kept, on_progress)?;
+		let mid_bytes = mid_cursor.into_inner();
+		let mid_demo = Demo::parse(&mid_bytes).context("parse intermediate 14089 demo")?;
+		let (writer, report_14130) = port_14130::run(&mid_demo, writer, on_progress)?;
+		drop(writer);
+
+		let (mut verbose_lines, warnings) = format_14089_stats(&report_14089);
+		verbose_lines.push(format_14130_stats(&report_14130));
+		Ok(PortOutcome {
+			bytes_out: report_14130.bytes_out,
+			verbose_lines,
+			warnings,
+			intermediate_14089: Some(mid_bytes),
+		})
+	} else {
+		let (writer, report) = port_14130::run(demo, writer, on_progress)?;
+		drop(writer);
+		Ok(PortOutcome {
+			bytes_out: report.bytes_out,
+			verbose_lines: vec![format_14130_stats(&report)],
+			warnings: Vec::new(),
+			intermediate_14089: None,
+		})
+	}
 }
 
 fn run_port(
 	target: Target,
 	demo: &Demo<'_>,
+	patch_from: i32,
 	writer: BufWriter<File>,
 	on_progress: &mut dyn FnMut(Progress),
 ) -> Result<PortOutcome> {
 	match target {
 		Target::V14089 => run_port_14089(demo, writer, on_progress),
+		Target::V14130 => run_port_14130(demo, patch_from, writer, on_progress),
 	}
 }
 
-fn check_port_output(target: Target, src: &Demo<'_>, written: &Demo<'_>) -> Result<()> {
+fn check_port_output(target: Target, src: &Demo<'_>, outcome: &PortOutcome, written: &Demo<'_>) -> Result<()> {
 	match target {
 		Target::V14089 => port_14089::check_output(src, written),
+		Target::V14130 => match &outcome.intermediate_14089 {
+			Some(mid_bytes) => {
+				let mid = Demo::parse(mid_bytes).context("parse intermediate 14089 demo")?;
+				port_14089::check_output(src, &mid)?;
+				port_14130::check_output(&mid, written)
+			}
+			None => port_14130::check_output(src, written),
+		},
 	}
 }
 
@@ -204,14 +264,14 @@ fn run_upgrade(
 	};
 
 	println!("{}", input.display());
-	let outcome = run_port(target, demo, writer, &mut on_progress)?;
+	let outcome = run_port(target, demo, patch_from, writer, &mut on_progress)?;
 	let convert_elapsed = total_start.elapsed();
 
 	// TODO: make verify disabled by default when all ports are done to save up time
 	let verify_start = Instant::now();
 	let written_map = map_file(out_path)?;
 	let written_demo = Demo::parse(&written_map).with_context(|| format!("parse {}", out_path.display()))?;
-	check_port_output(target, demo, &written_demo)?;
+	check_port_output(target, demo, &outcome, &written_demo)?;
 	let verify_report = verify::run(&written_demo);
 	if !verify_report.ok() {
 		bail!(
@@ -256,21 +316,30 @@ fn main() -> Result<()> {
 	}
 
 	let Some(demo_path) = cli.demo else {
-		bail!("no demo specified; pass <DEMO> --target 14089 or --verify <DEMO>");
+		bail!("no demo specified; pass <DEMO> --target 14089|14130 or --verify <DEMO>");
 	};
 	let Some(target) = cli.target else {
-		bail!("--target 14089 is currently required during phased build");
+		bail!("--target 14089|14130 is currently required during phased build");
 	};
 
 	let map = map_file(&demo_path)?;
 	let demo = Demo::parse(&map).with_context(|| format!("parse {}", demo_path.display()))?;
-	let patch_from = read_patch_version(&demo)?;
+	let patch_from = demo::patch_version(&demo)?;
 	ensure!(
 		SUPPORTED_PATCHES.contains(&patch_from),
 		"unsupported demo patch {}: supported range is {}..={}",
 		demo::format_patch(patch_from),
 		demo::format_patch(*SUPPORTED_PATCHES.start()),
 		demo::format_patch(*SUPPORTED_PATCHES.end())
+	);
+	let target_range = target.source_patches();
+	ensure!(
+		target_range.contains(&patch_from),
+		"demo patch {} is not supported for target {} (supported: {}..={})",
+		demo::format_patch(patch_from),
+		demo::format_patch(target.patch() as i32),
+		demo::format_patch(*target_range.start()),
+		demo::format_patch(*target_range.end())
 	);
 
 	let out_path = cli

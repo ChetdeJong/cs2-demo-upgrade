@@ -4,10 +4,10 @@ mod weapon_anim;
 
 use crate::assets::{self, Reference14089};
 use crate::codec::{self, Command, EntityClasses, Entry, Schema};
+use crate::convert::field_ops;
 use crate::convert::manifest;
 use crate::convert::port_14089::entity_patch::{
-	EntityCreateHistory, NativeExtras, OutputVerifier, PE_ENTITY_DATA, PE_HAS_PVS_VIS_BITS, PE_SERIALIZED_ENTITIES,
-	PE_UPDATED_ENTRIES, decode_packet_entities, patch_silenced_shot,
+	EntityCreateHistory, NativeExtras, OutputVerifier, patch_silenced_shot,
 };
 use crate::convert::port_14089::pawn_state::{PawnAppearanceTracker, PawnVelocityTracker};
 use crate::convert::port_14089::weapon_anim::WeaponAnimTracker;
@@ -16,7 +16,7 @@ use crate::convert::resource;
 use crate::convert::schema_map::{NamedSchema, SchemaMapper};
 use crate::convert::string_tables::{self, BaselineDecision, BaselineRewriter};
 use crate::demo::packet::{self, field, msg};
-use crate::demo::{Demo, DemoWriter, Frame, NetMessage, cmd, netmsg, pb};
+use crate::demo::{self, Demo, DemoWriter, Frame, NetMessage, cmd, netmsg, pb};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Seek, Write};
@@ -92,14 +92,6 @@ impl TargetBundle {
 			weapon_model_map,
 		})
 	}
-}
-
-fn read_patch_version(demo: &Demo<'_>) -> Result<i32> {
-	let header = demo
-		.first(cmd::FILE_HEADER)
-		.context("demo has no DEM_FileHeader")?
-		.data()?;
-	Ok(pb::get_varint(&header, field::FILE_HEADER_PATCH_VERSION)?.map_or(0, pb::int32))
 }
 
 fn is_animation_frame(frame_cmd: u32) -> bool {
@@ -363,9 +355,10 @@ impl<'a> Port14089<'a> {
 		frame: &Frame<'_>,
 		history: Option<&mut EntityCreateHistory<'_, '_>>,
 	) -> Result<Vec<u8>> {
-		let has_pvs = pb::get_varint(&message.payload, PE_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
+		let has_pvs =
+			pb::get_varint(&message.payload, field::PACKET_ENTITIES_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
 		let before_classes = live_source.clone();
-		let decoded = decode_packet_entities(self.source_schema, live_source, &message.payload)?;
+		let decoded = field_ops::decode_packet_entities(self.source_schema, live_source, &message.payload)?;
 		if !is_full_packet && let Some(hist) = history {
 			hist.record_creates(frame.index, &decoded.entries);
 		}
@@ -486,9 +479,9 @@ impl<'a> Port14089<'a> {
 		let entry_count = converted.len();
 
 		let mut edits = [
-			pb::Edit::bytes(PE_ENTITY_DATA, &encoded),
-			pb::Edit::bytes(PE_SERIALIZED_ENTITIES, &serialized),
-			pb::Edit::varint(PE_UPDATED_ENTRIES, entry_count as u64),
+			pb::Edit::bytes(field::PACKET_ENTITIES_ENTITY_DATA, &encoded),
+			pb::Edit::bytes(field::PACKET_ENTITIES_SERIALIZED_ENTITIES, &serialized),
+			pb::Edit::varint(field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64),
 		];
 		let mut patched = pb::set_fields(&message.payload, &mut edits)?;
 		ensure!(
@@ -502,7 +495,7 @@ impl<'a> Port14089<'a> {
 			edits[1].replaced
 		);
 		if edits[2].replaced == 0 && entry_count > 0 {
-			pb::write_varint_field(&mut patched, PE_UPDATED_ENTRIES, entry_count as u64);
+			pb::write_varint_field(&mut patched, field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64);
 		}
 		Ok(patched)
 	}
@@ -534,7 +527,7 @@ pub fn run<W: Write + Seek>(
 	animation: AnimationFrames,
 	on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(W, Report)> {
-	let patch_from = read_patch_version(src)?;
+	let patch_from = demo::patch_version(src)?;
 	ensure!(
 		(SOURCE_FIRST..=SOURCE_LAST).contains(&patch_from),
 		"demo has patch version {}: {} port only takes {}..={}",
@@ -612,7 +605,7 @@ pub fn run<W: Write + Seek>(
 }
 
 pub fn check_output(src: &Demo<'_>, out: &Demo<'_>) -> Result<()> {
-	let patch = read_patch_version(out)?;
+	let patch = demo::patch_version(out)?;
 	ensure!(
 		patch as u32 == TARGET_PATCH,
 		"output header has patch version {}",
@@ -666,9 +659,10 @@ pub fn check_output(src: &Demo<'_>, out: &Demo<'_>) -> Result<()> {
 			} else {
 				std::mem::take(&mut live_classes)
 			};
-			let decoded = decode_packet_entities(&schema, &mut state, &message.payload)?;
+			let decoded = field_ops::decode_packet_entities(&schema, &mut state, &message.payload)?;
 			let expected_serialized = codec::serialized_entities(&decoded.entries, &decoded.field_bits);
-			let actual_serialized = pb::get_bytes(&message.payload, PE_SERIALIZED_ENTITIES)?.unwrap_or_default();
+			let actual_serialized =
+				pb::get_bytes(&message.payload, field::PACKET_ENTITIES_SERIALIZED_ENTITIES)?.unwrap_or_default();
 			ensure!(
 				actual_serialized == expected_serialized.as_slice(),
 				"tick {}: serialized_entities does not match entity_data",

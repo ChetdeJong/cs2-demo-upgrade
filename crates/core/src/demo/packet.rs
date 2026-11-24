@@ -21,12 +21,16 @@ pub mod field {
 	pub const FULL_PACKET_STRING_TABLE: u32 = 1;
 	pub const FULL_PACKET_PACKET: u32 = 2;
 
-	// CNETMsg_Tick / CSVCMsg_ServerInfo:
+	// CNETMsg_Tick / CSVCMsg_ServerInfo / CSVCMsg_PacketEntities:
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
 	pub const NET_TICK_TICK: u32 = 1;
 	pub const SERVER_INFO_PROTOCOL: u32 = 1;
 	pub const SERVER_INFO_MAX_CLASSES: u32 = 11;
 	pub const SERVER_INFO_GAME_SESSION_MANIFEST: u32 = 20;
+	pub const PACKET_ENTITIES_UPDATED_ENTRIES: u32 = 2;
+	pub const PACKET_ENTITIES_ENTITY_DATA: u32 = 7;
+	pub const PACKET_ENTITIES_SERIALIZED_ENTITIES: u32 = 13;
+	pub const PACKET_ENTITIES_HAS_PVS_VIS_BITS: u32 = 16;
 }
 
 pub fn carries_messages(frame_cmd: u32) -> bool {
