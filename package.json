@@ -1,5 +1,7 @@
 {
   "name": "cs2-demo-upgrade",
+  "author": "ChetdeJong",
+  "license": "GPL-3.0-or-later",
   "module": "index.ts",
   "type": "module",
   "private": true,
