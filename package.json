@@ -4,11 +4,13 @@
   "type": "module",
   "private": true,
   "scripts": {
+    "extract": "bun run scripts/extract-assets.ts",
     "typecheck": "bun check",
-	"format": "bun fmt \"./**/*.ts\""
+    "format": "bun fmt \"./**/*.ts\""
   },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/bun": "latest",
+    "keyvalues-tools": "^1.1.0"
   },
   "peerDependencies": {
     "typescript": "^7"
