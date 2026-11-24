@@ -139,6 +139,19 @@ impl EntityClasses {
 	}
 }
 
+// Drop updates synthesized for entities that have left PVS; the client would apply them to the next entity in frame.
+pub fn drop_out_of_pvs_updates(entries: &mut Vec<Entry>, out_of_pvs: &[i32]) -> usize {
+	if out_of_pvs.is_empty() {
+		return 0;
+	}
+	let before = entries.len();
+	entries.retain(|entry| {
+		!(matches!(entry.command, Command::Update { .. } | Command::UpdateNoFields { .. })
+			&& out_of_pvs.binary_search(&entry.index).is_ok())
+	});
+	before - entries.len()
+}
+
 pub struct Decoded {
 	pub entries: Vec<Entry>,
 	pub field_bits: Vec<usize>,
@@ -321,12 +334,13 @@ pub fn encode_message_entities(
 	payload: &[u8],
 	entries: &[Entry],
 	has_pvs_bits: bool,
+	padding: Option<&Bits>,
 	tail: &Bits,
 ) -> Result<(Vec<u8>, Vec<usize>)> {
 	let mut field_bits = Vec::with_capacity(entries.len());
 	let mut writer = write_entries(schema, entries, has_pvs_bits, Some(&mut field_bits), payload.len())?;
 	if pb::get_bytes(payload, TAG_NON_TRANSMITTED_ENTITIES)?.is_some() {
-		write_padding(&mut writer, (tail.len() < 8).then_some(tail));
+		write_padding(&mut writer, padding);
 	} else {
 		tail.write_to(&mut writer);
 	}

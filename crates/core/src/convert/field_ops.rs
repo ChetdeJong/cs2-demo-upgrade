@@ -1,0 +1,140 @@
+use crate::codec::{Bits, Command, Entry, FieldValue, Path, Schema, Value};
+use anyhow::{Result, bail};
+
+const INVALID_ENTITY_HANDLE: u64 = 0xFF_FFFF;
+const ENTITY_INDEX_MASK: u32 = 0x3FFF;
+
+pub fn read_varint(bits: &Bits, max_bytes: usize) -> u64 {
+	let mut out = 0u64;
+	for (idx, &byte) in bits.bytes().iter().enumerate().take(max_bytes) {
+		out |= u64::from(byte & 0x7f) << (7 * idx);
+		if byte & 0x80 == 0 {
+			break;
+		}
+	}
+	out
+}
+
+pub fn read_resource_id(bits: &Bits) -> u64 {
+	read_varint(bits, 10)
+}
+
+pub fn read_entity_handle_index(bits: &Bits) -> Option<i32> {
+	let raw = read_varint(bits, 5);
+	(raw != INVALID_ENTITY_HANDLE).then_some((raw as u32 & ENTITY_INDEX_MASK) as i32)
+}
+
+pub fn decode_value(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<Value> {
+	schema.decoder(class_id, path)?.decode(&mut bits.reader(), &schema.qf)
+}
+
+pub fn decode_f32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<f32> {
+	match decode_value(schema, class_id, path, bits)? {
+		Value::F32(v) => Ok(v),
+		other => bail!("expected f32 at {path:?}, got {other:?}"),
+	}
+}
+
+pub fn decode_u32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u32> {
+	match decode_value(schema, class_id, path, bits)? {
+		Value::U32(v) => Ok(v),
+		Value::I32(v) => Ok(v as u32),
+		Value::U64(v) => Ok(v as u32),
+		Value::Bool(v) => Ok(u32::from(v)),
+		other => bail!("expected u32 at {path:?}, got {other:?}"),
+	}
+}
+
+pub fn decode_u64(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u64> {
+	match decode_value(schema, class_id, path, bits)? {
+		Value::U64(v) => Ok(v),
+		Value::U32(v) => Ok(u64::from(v)),
+		Value::Bool(v) => Ok(u64::from(v)),
+		other => bail!("expected u64 at {path:?}, got {other:?}"),
+	}
+}
+
+// Maintains a path-sorted entity field list for O(log n) updates and body-group array writes.
+pub struct FieldEditor<'a>(&'a mut Vec<FieldValue>);
+
+impl<'a> FieldEditor<'a> {
+	pub fn new(fields: &'a mut Vec<FieldValue>) -> Self {
+		Self(fields)
+	}
+
+	pub fn find(&self, path: &Path) -> Option<&Bits> {
+		self.0.iter().find(|f| f.path == *path).map(|f| &f.value)
+	}
+
+	pub fn upsert(&mut self, path: Path, value: Bits) {
+		let entry = FieldValue { path, value };
+		match self
+			.0
+			.binary_search_by(|existing| existing.path.as_slice().cmp(path.as_slice()))
+		{
+			Ok(idx) => self.0[idx] = entry,
+			Err(idx) => self.0.insert(idx, entry),
+		}
+	}
+
+	pub fn upsert_all(&mut self, items: impl IntoIterator<Item = FieldValue>) {
+		for item in items {
+			self.upsert(item.path, item.value);
+		}
+	}
+
+	pub fn copy_if_present(&mut self, from: &Path, to: Path) {
+		if let Some(value) = self.find(from).cloned() {
+			self.upsert(to, value);
+		}
+	}
+
+	pub fn set_body_group_choices(&mut self, base_path: &Path, choices: &[u32]) {
+		let prefix = base_path.as_slice();
+		self.0.retain(|f| !f.path.as_slice().starts_with(prefix));
+		self.upsert(*base_path, Bits::varint(choices.len() as u64));
+		for (elem_idx, &choice) in choices.iter().enumerate() {
+			let mut elem_path = prefix.to_vec();
+			elem_path.push(elem_idx as i32);
+			// Body-group choices are zigzag-encoded signed varints; non-negative values encode as `2 * choice`.
+			self.upsert(Path::from_slice(&elem_path), Bits::varint(u64::from(choice) * 2));
+		}
+	}
+}
+
+// Merges synthesized fields into an entity's packet entry, creating or upgrading an Update entry if needed.
+pub fn merge_entity_fields(
+	entries: &mut Vec<Entry>,
+	entity_index: i32,
+	has_pvs: bool,
+	mut new_fields: Vec<FieldValue>,
+) {
+	match entries.binary_search_by_key(&entity_index, |e| e.index) {
+		Ok(idx) => match &mut entries[idx].command {
+			Command::Create { fields, .. } | Command::Update { fields, .. } => {
+				FieldEditor::new(fields).upsert_all(new_fields);
+			}
+			cmd @ Command::UpdateNoFields { .. } => {
+				new_fields.sort_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
+				*cmd = Command::Update {
+					pvs_high_bit: has_pvs.then_some(false),
+					fields: new_fields,
+				};
+			}
+			Command::Leave | Command::Delete => {}
+		},
+		Err(insert_at) => {
+			new_fields.sort_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
+			entries.insert(
+				insert_at,
+				Entry {
+					index: entity_index,
+					command: Command::Update {
+						pvs_high_bit: has_pvs.then_some(false),
+						fields: new_fields,
+					},
+				},
+			);
+		}
+	}
+}

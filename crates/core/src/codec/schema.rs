@@ -24,6 +24,7 @@ mod tag {
 	pub const FLATTENED_FIELDS: u32 = 3;
 
 	pub const SERIALIZER_NAME_SYM: u32 = 1;
+	pub const SERIALIZER_VERSION: u32 = 2;
 	pub const SERIALIZER_FIELDS_INDEX: u32 = 3;
 
 	pub const FIELD_VAR_TYPE_SYM: u32 = 1;
@@ -33,11 +34,44 @@ mod tag {
 	pub const FIELD_HIGH_VALUE: u32 = 5;
 	pub const FIELD_ENCODE_FLAGS: u32 = 6;
 	pub const FIELD_SERIALIZER_NAME_SYM: u32 = 7;
+	pub const FIELD_SERIALIZER_VERSION: u32 = 8;
+	pub const FIELD_SEND_NODE_SYM: u32 = 9;
 	pub const FIELD_VAR_ENCODER_SYM: u32 = 10;
+	pub const FIELD_POLYMORPHIC_TYPES: u32 = 11;
+	pub const FIELD_VAR_SERIALIZER_SYM: u32 = 12;
 }
 
 // Source 2 send-table path resolution caps at 6 indices (matching engine and demoparser).
 const MAX_FIELD_DEPTH: usize = 6;
+
+#[derive(Clone, Debug, Default)]
+pub struct RawField {
+	pub var_type_sym: Option<i32>,
+	pub var_name_sym: Option<i32>,
+	pub bit_count: Option<i32>,
+	pub low: Option<f32>,
+	pub high: Option<f32>,
+	pub flags: Option<i32>,
+	pub serializer_sym: Option<i32>,
+	pub serializer_version: Option<i32>,
+	pub send_node_sym: Option<i32>,
+	pub encoder_sym: Option<i32>,
+	pub var_serializer_sym: Option<i32>,
+	pub polymorphic: Vec<(Option<i32>, Option<i32>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawSerializer {
+	pub name_sym: Option<i32>,
+	pub version: Option<i32>,
+	pub field_indices: Vec<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawClass {
+	pub id: Option<i32>,
+	pub network_name: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct FlatField {
@@ -49,6 +83,7 @@ pub struct FlatField {
 	pub low: Option<f32>,
 	pub high: Option<f32>,
 	pub flags: Option<i32>,
+	pub raw: RawField,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +120,9 @@ pub struct Schema {
 	pub flat: Vec<FlatField>,
 	pub qf: Vec<QuantizedFloat>,
 	pub class_bits: u32,
+	pub symbols: Vec<String>,
+	pub raw_serializers: Vec<RawSerializer>,
+	pub raw_classes: Vec<RawClass>,
 }
 
 impl Field {
@@ -128,7 +166,7 @@ impl Schema {
 			&resolved.types,
 			&resolved.decoders,
 		)?;
-		let classes = bind_classes(class_info_frame, serializers_by_name)?;
+		let (classes, raw_classes) = bind_classes(class_info_frame, serializers_by_name)?;
 		let class_bits = classes.len().next_power_of_two().trailing_zeros();
 
 		Ok(Self {
@@ -137,6 +175,9 @@ impl Schema {
 			flat: resolved.flat,
 			qf: resolved.qf,
 			class_bits,
+			symbols: raw.symbols,
+			raw_serializers: raw.serializers,
+			raw_classes,
 		})
 	}
 
@@ -199,11 +240,6 @@ impl Schema {
 	}
 }
 
-struct RawSerializer {
-	name_sym: Option<i32>,
-	field_indices: Vec<i32>,
-}
-
 struct RawSendTables<'a> {
 	symbols: Vec<String>,
 	serializers: Vec<RawSerializer>,
@@ -261,17 +297,20 @@ fn parse_send_tables(frame: &[u8]) -> Result<RawSendTables<'_>> {
 	let mut serializers = Vec::with_capacity(raw_serializer_blobs.len());
 	for blob in raw_serializer_blobs {
 		let mut name_sym = None;
+		let mut version = None;
 		let mut field_indices = Vec::new();
 		for entry in pb::fields(blob) {
 			let entry = entry?;
 			match entry.number {
 				tag::SERIALIZER_NAME_SYM => name_sym = entry.varint().map(pb::int32),
+				tag::SERIALIZER_VERSION => version = entry.varint().map(pb::int32),
 				tag::SERIALIZER_FIELDS_INDEX => append_repeated_int32(&mut field_indices, entry.value)?,
 				_ => {}
 			}
 		}
 		serializers.push(RawSerializer {
 			name_sym,
+			version,
 			field_indices,
 		});
 	}
@@ -284,41 +323,49 @@ fn parse_send_tables(frame: &[u8]) -> Result<RawSendTables<'_>> {
 }
 
 fn parse_flat_field(symbols: &[String], blob: &[u8]) -> Result<FlatField> {
-	let (mut var_type_sym, mut var_name_sym, mut bit_count, mut low, mut high, mut flags) =
-		(None, None, None, None, None, None);
-	let (mut serializer_sym, mut encoder_sym) = (None, None);
+	let mut raw = RawField::default();
 
 	for entry in pb::fields(blob) {
 		let entry = entry?;
 		match entry.number {
-			tag::FIELD_VAR_TYPE_SYM => var_type_sym = entry.varint().map(pb::int32),
-			tag::FIELD_VAR_NAME_SYM => var_name_sym = entry.varint().map(pb::int32),
-			tag::FIELD_BIT_COUNT => bit_count = entry.varint().map(pb::int32),
-			tag::FIELD_LOW_VALUE => low = entry.fixed32().map(f32::from_bits),
-			tag::FIELD_HIGH_VALUE => high = entry.fixed32().map(f32::from_bits),
-			tag::FIELD_ENCODE_FLAGS => flags = entry.varint().map(pb::int32),
-			tag::FIELD_SERIALIZER_NAME_SYM => serializer_sym = entry.varint().map(pb::int32),
-			tag::FIELD_VAR_ENCODER_SYM => encoder_sym = entry.varint().map(pb::int32),
+			tag::FIELD_VAR_TYPE_SYM => raw.var_type_sym = entry.varint().map(pb::int32),
+			tag::FIELD_VAR_NAME_SYM => raw.var_name_sym = entry.varint().map(pb::int32),
+			tag::FIELD_BIT_COUNT => raw.bit_count = entry.varint().map(pb::int32),
+			tag::FIELD_LOW_VALUE => raw.low = entry.fixed32().map(f32::from_bits),
+			tag::FIELD_HIGH_VALUE => raw.high = entry.fixed32().map(f32::from_bits),
+			tag::FIELD_ENCODE_FLAGS => raw.flags = entry.varint().map(pb::int32),
+			tag::FIELD_SERIALIZER_NAME_SYM => raw.serializer_sym = entry.varint().map(pb::int32),
+			tag::FIELD_SERIALIZER_VERSION => raw.serializer_version = entry.varint().map(pb::int32),
+			tag::FIELD_SEND_NODE_SYM => raw.send_node_sym = entry.varint().map(pb::int32),
+			tag::FIELD_VAR_ENCODER_SYM => raw.encoder_sym = entry.varint().map(pb::int32),
+			tag::FIELD_POLYMORPHIC_TYPES => {
+				let poly = entry.bytes().context("polymorphic type")?;
+				let name = pb::get_varint(poly, 1)?.map(pb::int32);
+				let version = pb::get_varint(poly, 2)?.map(pb::int32);
+				raw.polymorphic.push((name, version));
+			}
+			tag::FIELD_VAR_SERIALIZER_SYM => raw.var_serializer_sym = entry.varint().map(pb::int32),
 			_ => {}
 		}
 	}
 
 	// Unset protobuf symbol indices default to symbol 0; keep numeric presence so encoding can default `high` to 1.0.
 	Ok(FlatField {
-		var_name: symbol_at(symbols, var_name_sym.unwrap_or(0))?.to_string(),
-		var_type: symbol_at(symbols, var_type_sym.unwrap_or(0))?.to_string(),
-		encoder: match encoder_sym {
+		var_name: symbol_at(symbols, raw.var_name_sym.unwrap_or(0))?.to_string(),
+		var_type: symbol_at(symbols, raw.var_type_sym.unwrap_or(0))?.to_string(),
+		encoder: match raw.encoder_sym {
 			Some(sym) => symbol_at(symbols, sym)?.to_string(),
 			None => String::new(),
 		},
-		serializer: match serializer_sym {
+		serializer: match raw.serializer_sym {
 			Some(sym) => Some(symbol_at(symbols, sym)?.to_string()),
 			None => None,
 		},
-		bit_count,
-		low,
-		high,
-		flags,
+		bit_count: raw.bit_count,
+		low: raw.low,
+		high: raw.high,
+		flags: raw.flags,
+		raw,
 	})
 }
 
@@ -570,14 +617,17 @@ fn build_field(
 	})
 }
 
-fn bind_classes(class_info_frame: &[u8], mut unclaimed_serializers: HashMap<String, u32>) -> Result<Vec<Class>> {
-	let mut entries = Vec::new();
+fn bind_classes(
+	class_info_frame: &[u8],
+	mut unclaimed_serializers: HashMap<String, u32>,
+) -> Result<(Vec<Class>, Vec<RawClass>)> {
+	let mut raw_classes = Vec::new();
 	for field in pb::fields(class_info_frame) {
 		let field = field?;
 		if let (tag::CLASS_INFO_CLASSES, Some(blob)) = (field.number, field.bytes()) {
-			let class_id = pb::get_varint(blob, tag::CLASS_ID)?.map(pb::int32).unwrap_or(0);
-			let network_name = pb::get_str(blob, tag::CLASS_NETWORK_NAME)?.unwrap_or("");
-			entries.push((class_id, network_name.to_string()));
+			let id = pb::get_varint(blob, tag::CLASS_ID)?.map(pb::int32);
+			let network_name = pb::get_str(blob, tag::CLASS_NETWORK_NAME)?.map(str::to_string);
+			raw_classes.push(RawClass { id, network_name });
 		}
 	}
 
@@ -586,23 +636,25 @@ fn bind_classes(class_info_frame: &[u8], mut unclaimed_serializers: HashMap<Stri
 			name: "None".to_string(),
 			serializer: None,
 		};
-		entries.len() + 1
+		raw_classes.len() + 1
 	];
 
-	for (class_id, name) in entries {
+	for entry in &raw_classes {
+		let class_id = entry.id.unwrap_or(0);
+		let name = entry.network_name.as_deref().unwrap_or("");
 		let slot = usize::try_from(class_id)
 			.ok()
 			.filter(|&idx| idx < classes.len())
 			.with_context(|| format!("class id {class_id} out of range"))?;
-		if let Some(ser_id) = unclaimed_serializers.remove(&name) {
+		if let Some(ser_id) = unclaimed_serializers.remove(name) {
 			classes[slot] = Class {
-				name,
+				name: name.to_string(),
 				serializer: Some(ser_id),
 			};
 		}
 	}
 
-	Ok(classes)
+	Ok((classes, raw_classes))
 }
 
 fn primitive_decoder(type_name: &str) -> Option<Decoder> {

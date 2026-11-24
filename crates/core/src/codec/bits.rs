@@ -17,6 +17,30 @@ pub struct Bits {
 }
 
 impl Bits {
+	pub fn varint(mut value: u64) -> Self {
+		let mut buf = [0u8; INLINE_BYTES];
+		let mut len = 0;
+		while value >= 0x80 {
+			buf[len] = (value as u8 & 0x7f) | 0x80;
+			value >>= 7;
+			len += 1;
+		}
+		buf[len] = value as u8;
+		Self {
+			bit_len: ((len + 1) * 8) as u32,
+			storage: Storage::Inline(buf),
+		}
+	}
+
+	pub fn f32(value: f32) -> Self {
+		let mut buf = [0u8; INLINE_BYTES];
+		buf[..4].copy_from_slice(&value.to_le_bytes());
+		Self {
+			bit_len: 32,
+			storage: Storage::Inline(buf),
+		}
+	}
+
 	pub fn from_bytes(bytes: &[u8], bit_len: usize) -> Self {
 		Self::slice(bytes, 0, bit_len)
 	}

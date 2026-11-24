@@ -13,7 +13,7 @@ const IMPLICIT_POINTER_TYPES: [&str; 5] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct FieldType {
+pub(crate) struct FieldType {
 	pub base: String,
 	pub generic: Option<Box<FieldType>>,
 	pub is_pointer: bool,
@@ -21,7 +21,7 @@ pub(super) struct FieldType {
 }
 
 // Parses C++ send-table type strings of the form `Base[< Inner >][*][[Len]]`.
-pub(super) fn parse(raw: &str) -> Result<FieldType> {
+pub(crate) fn parse(raw: &str) -> Result<FieldType> {
 	let trimmed = raw.trim();
 	let base_end = trimmed.find(['<', '*', '[']).unwrap_or(trimmed.len());
 	let base = trimmed[..base_end].trim();
