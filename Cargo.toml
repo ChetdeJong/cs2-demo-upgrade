@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+cs2-demo-upgrade-core = { path = "crates/core" }
+anyhow = "1.0"
+snap = "1.1"
+libm = "0.2"
+clap = { version = "4.5", features = ["derive"] }
+memmap2 = "0.9"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+strip = true

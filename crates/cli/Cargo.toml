@@ -1,0 +1,11 @@
+[package]
+name = "cs2-demo-upgrade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cs2-demo-upgrade-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+memmap2.workspace = true
