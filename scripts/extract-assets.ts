@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import { $ } from 'bun';
 import { type KV3Object, type KV3Value, parseKV3 } from 'keyvalues-tools';
 
+import { requireEnv } from './shared';
+
 const CS2_INSTALLS_FOLDERS = {
 	pre14089: '1.40.8.8',
 	phase2: '1.41.2.9',
@@ -377,12 +379,6 @@ async function extractBoneMasks(vpk: VpkReader): Promise<string[]> {
 async function saveJson(outDir: string, filename: string, data: unknown, pretty = true): Promise<void> {
 	const json = pretty ? `${JSON.stringify(data, null, 2)}\n` : `${JSON.stringify(data)}\n`;
 	await Bun.write(join(outDir, filename), json);
-}
-
-function requireEnv(name: string): string {
-	const value = Bun.env[name]?.trim();
-	if (!value) throw new Error(`Missing required environment variable ${name} (set it in .env)`);
-	return value;
 }
 
 async function extract14089Assets(
