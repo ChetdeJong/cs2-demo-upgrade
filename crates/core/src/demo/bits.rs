@@ -20,6 +20,10 @@ impl<'a> BitReader<'a> {
 		self.pos
 	}
 
+	pub fn data(&self) -> &'a [u8] {
+		self.buf
+	}
+
 	pub fn bits_left(&self) -> usize {
 		self.len - self.pos
 	}
