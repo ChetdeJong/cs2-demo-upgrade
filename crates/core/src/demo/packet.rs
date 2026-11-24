@@ -2,11 +2,13 @@ use crate::demo::{Frame, Stream, cmd, netmsg, pb};
 use anyhow::{Context, Result};
 
 pub mod msg {
-	// SVC_Messages:
+	// NET_Messages / SVC_Messages:
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
+	pub const NET_TICK: u32 = 4;
 	pub const SVC_SERVER_INFO: u32 = 40;
 	pub const SVC_CREATE_STRING_TABLE: u32 = 44;
 	pub const SVC_UPDATE_STRING_TABLE: u32 = 45;
+	pub const SVC_CLEAR_ALL_STRING_TABLES: u32 = 51;
 	pub const SVC_PACKET_ENTITIES: u32 = 55;
 }
 
@@ -14,13 +16,17 @@ pub mod field {
 	// CDemoFileHeader, CDemoPacket, CDemoFullPacket:
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/demo.proto
 	pub const FILE_HEADER_PATCH_VERSION: u32 = 2;
+	pub const FILE_HEADER_BUILD_NUM: u32 = 13;
 	pub const PACKET_DATA: u32 = 3;
 	pub const FULL_PACKET_STRING_TABLE: u32 = 1;
 	pub const FULL_PACKET_PACKET: u32 = 2;
 
-	// CSVCMsg_ServerInfo:
+	// CNETMsg_Tick / CSVCMsg_ServerInfo:
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
+	pub const NET_TICK_TICK: u32 = 1;
 	pub const SERVER_INFO_PROTOCOL: u32 = 1;
+	pub const SERVER_INFO_MAX_CLASSES: u32 = 11;
+	pub const SERVER_INFO_GAME_SESSION_MANIFEST: u32 = 20;
 }
 
 pub fn carries_messages(frame_cmd: u32) -> bool {
