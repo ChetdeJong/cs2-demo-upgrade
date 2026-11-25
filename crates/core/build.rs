@@ -101,6 +101,9 @@ fn main() -> Result<()> {
 		.context("workspace root not found")?
 		.join("data");
 	let out_dir = PathBuf::from(env::var("OUT_DIR").context("OUT_DIR")?);
+	if env::var_os("CARGO_FEATURE_PACK_ASSETS").is_none() {
+		return Ok(());
+	}
 
 	pack_14089_reference(&data_dir, &out_dir, REFERENCE_14089)?;
 	pack_string_list(&data_dir, &out_dir, MANIFEST_14089)?;

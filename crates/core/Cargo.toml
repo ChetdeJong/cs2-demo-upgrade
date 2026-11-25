@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["pack-assets"]
+# Embed data/*.json into the binary; off for tools that generate those files.
+pack-assets = []
+
 [dependencies]
 anyhow.workspace = true
 snap.workspace = true
