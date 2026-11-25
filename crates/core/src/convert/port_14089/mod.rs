@@ -13,7 +13,7 @@ use crate::convert::port_14089::pawn_state::{PawnAppearanceTracker, PawnVelocity
 use crate::convert::port_14089::weapon_anim::WeaponAnimTracker;
 use crate::convert::progress::{self, Progress};
 use crate::convert::resource;
-use crate::convert::schema_map::{NamedSchema, SchemaMapper};
+use crate::convert::schema_map::{NamedSchema, SchemaMapper, SchemaRules};
 use crate::convert::string_tables::{self, BaselineDecision, BaselineRewriter};
 use crate::demo::packet::{self, field, msg};
 use crate::demo::{self, Demo, DemoWriter, Frame, NetMessage, cmd, netmsg, pb};
@@ -148,7 +148,10 @@ impl<'a> Port14089<'a> {
 			source_named,
 			&target.named,
 			target.weapon_model_map.clone(),
-			FIELD_RENAMES,
+			SchemaRules {
+				top_level_copies: FIELD_RENAMES,
+				..Default::default()
+			},
 		);
 		let dropped_classes: HashSet<u32> = source_named
 			.classes()

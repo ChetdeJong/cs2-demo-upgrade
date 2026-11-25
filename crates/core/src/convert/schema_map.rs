@@ -272,6 +272,11 @@ impl NamedSchema {
 		out
 	}
 
+	pub fn leaf_var_name(&self, class_id: u32, path: &Path) -> Option<&str> {
+		let field = self.leaf_field(class_id, path)?;
+		Some(field.key.rsplit_once('/').map_or(field.key.as_str(), |(_, var)| var))
+	}
+
 	fn leaf_field(&self, class_id: u32, path: &Path) -> Option<&NamedField> {
 		let mut ser = self.class_serializer.get(&(class_id as i32))?.as_str();
 		let mut rest = path.as_slice();
@@ -310,20 +315,30 @@ enum FieldPlan {
 	},
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct SchemaRules {
+	/// Serializer-scoped renames: `(serializer_base, old_key, new_key)`, applied when `old_key` is absent in target.
+	pub renames: &'static [(&'static str, &'static str, &'static str)],
+	/// Serializer-scoped moves into nested pointer serializers: `(serializer_base, old_key, new_key_path)`.
+	pub moves: &'static [(&'static str, &'static str, &'static [&'static str])],
+	/// Post-walk top-level key copies preserving original slot if needed (pre-14089 light probe).
+	pub top_level_copies: &'static [(&'static str, &'static str)],
+}
+
 enum ResolvedLeaf {
 	SameEncoding,
 	ChangedEncoding(String, String),
 }
 
 // Translates entity classes and field lists from a source schema onto a target schema,
-// caching plans per `(source_class, Path)` and applying resource remaps + top-level field renames.
+// caching plans per `(source_class, Path)` and applying resource remaps, renames, and moves.
 pub struct SchemaMapper<'a> {
 	source_schema: &'a Schema,
 	target_schema: &'a Schema,
 	source_named: &'a NamedSchema,
 	target_named: &'a NamedSchema,
 	resource_remap: BTreeMap<u64, u64>,
-	top_level_renames: &'static [(&'static str, &'static str)],
+	rules: SchemaRules,
 	class_id_table: Vec<Option<u32>>,
 	plan_cache: FastMap<(u32, Path), usize>,
 	plans: Vec<FieldPlan>,
@@ -341,7 +356,7 @@ impl<'a> SchemaMapper<'a> {
 		source_named: &'a NamedSchema,
 		target_named: &'a NamedSchema,
 		resource_remap: BTreeMap<u64, u64>,
-		top_level_renames: &'static [(&'static str, &'static str)],
+		rules: SchemaRules,
 	) -> Self {
 		let max_class = source_named.classes_by_id.keys().copied().max().unwrap_or(0).max(0) as usize;
 		let mut class_id_table = vec![None; max_class + 1];
@@ -359,7 +374,7 @@ impl<'a> SchemaMapper<'a> {
 			source_named,
 			target_named,
 			resource_remap,
-			top_level_renames,
+			rules,
 			class_id_table,
 			plan_cache: FastMap::default(),
 			plans: Vec::new(),
@@ -448,11 +463,11 @@ impl<'a> SchemaMapper<'a> {
 			"two source fields mapped to the same target path"
 		);
 
-		if !self.top_level_renames.is_empty() {
-			let renames = self.top_level_renames_for(source_class, target_class);
-			if !renames.is_empty() {
+		if !self.rules.top_level_copies.is_empty() {
+			let copies = self.top_level_copies_for(source_class, target_class);
+			if !copies.is_empty() {
 				let mut editor = FieldEditor::new(&mut mapped);
-				for &(from_path, to_path) in renames {
+				for &(from_path, to_path) in copies {
 					if let Some(fv) = fields.iter().find(|f| f.path == from_path) {
 						editor.upsert(to_path, fv.value.clone());
 					}
@@ -463,12 +478,12 @@ impl<'a> SchemaMapper<'a> {
 		Ok((target_class, mapped))
 	}
 
-	fn top_level_renames_for(&mut self, source_class: u32, target_class: u32) -> &[(Path, Path)] {
+	fn top_level_copies_for(&mut self, source_class: u32, target_class: u32) -> &[(Path, Path)] {
 		let source_named = self.source_named;
 		let target_named = self.target_named;
-		let renames = self.top_level_renames;
+		let copies = self.rules.top_level_copies;
 		self.rename_cache.entry(source_class).or_insert_with(|| {
-			renames
+			copies
 				.iter()
 				.filter_map(|&(from_key, to_key)| {
 					Some((
@@ -478,6 +493,125 @@ impl<'a> SchemaMapper<'a> {
 				})
 				.collect()
 		})
+	}
+
+	pub fn is_new(&self, target_class: u32, target_path: &Path) -> bool {
+		let Some(name) = self.target_named.classes_by_id.get(&(target_class as i32)) else {
+			return true;
+		};
+		let Some(mut target_ser) = self
+			.target_named
+			.class_serializer
+			.get(&(target_class as i32))
+			.map(String::as_str)
+		else {
+			return true;
+		};
+		let Some(&(source_class_i32, _)) = self.source_named.class_by_name.get(name) else {
+			return true;
+		};
+		let Some(source_top_ser) = self
+			.source_named
+			.class_serializer
+			.get(&source_class_i32)
+			.map(String::as_str)
+		else {
+			return true;
+		};
+
+		let mut keys = Vec::new();
+		let mut rest = target_path.as_slice();
+		while let Some((&idx, tail)) = rest.split_first() {
+			let Some(field) = self
+				.target_named
+				.serializers
+				.get(target_ser)
+				.and_then(|fs| fs.get(idx as usize))
+			else {
+				return true;
+			};
+			keys.push(field.key.as_str());
+			rest = tail;
+			if matches!(field.kind, ContainerKind::Vector | ContainerKind::Array(_)) && !rest.is_empty() {
+				rest = &rest[1..];
+			}
+			if rest.is_empty() {
+				break;
+			}
+			let Some(next) = field.nested_serializer.as_deref() else {
+				return true;
+			};
+			target_ser = next;
+		}
+
+		let source_base = serializer_base_name(source_top_ser);
+		if self
+			.rules
+			.moves
+			.iter()
+			.any(|&(ser, _, to)| ser == source_base && to == keys.as_slice())
+		{
+			return false;
+		}
+
+		let mut source_ser = source_top_ser;
+		for (step, &key) in keys.iter().enumerate() {
+			let Some(fields) = self.source_named.serializers.get(source_ser) else {
+				return true;
+			};
+			let found = fields
+				.iter()
+				.find(|f| f.key == key || self.renamed_key(source_ser, &f.key) == Some(key));
+			let Some(field) = found else {
+				return true;
+			};
+			if step + 1 == keys.len() {
+				return false;
+			}
+			let Some(next) = field.nested_serializer.as_deref() else {
+				return true;
+			};
+			source_ser = next;
+		}
+		true
+	}
+
+	pub fn vector_container_prefix(&self, target_class: u32, target_path: &Path) -> Option<Path> {
+		let mut ser = self.target_named.class_serializer.get(&(target_class as i32))?.as_str();
+		let slice = target_path.as_slice();
+		let mut taken = 0;
+		let mut rest = slice;
+		while let Some((&idx, tail)) = rest.split_first() {
+			let field = self.target_named.serializers.get(ser)?.get(idx as usize)?;
+			taken += 1;
+			if matches!(field.kind, ContainerKind::Vector | ContainerKind::Array(_)) {
+				return Some(Path::from_slice(&slice[..taken]));
+			}
+			rest = tail;
+			if rest.is_empty() {
+				break;
+			}
+			ser = field.nested_serializer.as_deref()?;
+		}
+		None
+	}
+
+	fn renamed_key(&self, ser: &str, key: &str) -> Option<&'static str> {
+		let base = serializer_base_name(ser);
+		self.rules
+			.renames
+			.iter()
+			.find(|&&(s, old, _)| s == base && old == key)
+			.map(|&(_, _, new)| new)
+	}
+
+	fn moved_keys(&self, ser: &str, key: &str) -> Option<&'static [&'static str]> {
+		let base = serializer_base_name(ser);
+		self.rules
+			.moves
+			.iter()
+			.find(|&&(s, old, _)| s == base && old == key)
+			.map(|&(_, _, new_path)| new_path)
 	}
 
 	fn get_or_build_qf_encoder(&mut self, field: &NamedField) -> Result<usize> {
@@ -589,11 +723,23 @@ impl<'a> SchemaMapper<'a> {
 		let old_field = source_fields
 			.get(path[0] as usize)
 			.ok_or_else(|| format!("{source_ser}: index {} out of range", path[0]))?;
-		let new_idx = *self
-			.target_named
-			.field_index
-			.get(target_ser)
-			.and_then(|idx_map| idx_map.get(&old_field.key))
+		let target_index = self.target_named.field_index.get(target_ser);
+
+		if old_field.kind == ContainerKind::Value
+			&& path.len() == 1
+			&& target_index.is_none_or(|m| !m.contains_key(&old_field.key))
+			&& let Some(keys) = self.moved_keys(source_ser, &old_field.key)
+		{
+			return self.walk_moved(target_ser, keys, old_field, out);
+		}
+
+		let new_idx = *target_index
+			.and_then(|idx_map| {
+				idx_map.get(&old_field.key).or_else(|| {
+					self.renamed_key(source_ser, &old_field.key)
+						.and_then(|k| idx_map.get(k))
+				})
+			})
 			.ok_or_else(|| format!("{}: {} removed", serializer_base_name(source_ser), old_field.key))?;
 		let new_field = &target_fields[new_idx];
 		out.push(new_idx as i32);
@@ -658,5 +804,50 @@ impl<'a> SchemaMapper<'a> {
 				}
 			}
 		}
+	}
+
+	fn walk_moved(
+		&self,
+		mut target_ser: &'a str,
+		keys: &[&str],
+		old_field: &NamedField,
+		out: &mut Vec<i32>,
+	) -> Result<ResolvedLeaf, String> {
+		for (step, &key) in keys.iter().enumerate() {
+			let idx = *self
+				.target_named
+				.field_index
+				.get(target_ser)
+				.and_then(|m| m.get(key))
+				.ok_or_else(|| format!("{}: moved target {key} missing", serializer_base_name(target_ser)))?;
+			let target_field = &self
+				.target_named
+				.serializers
+				.get(target_ser)
+				.ok_or_else(|| format!("serializer {target_ser} missing"))?[idx];
+			out.push(idx as i32);
+			if step + 1 == keys.len() {
+				if target_field.kind != ContainerKind::Value {
+					return Err(format!(
+						"{}: moved target {key} is {:?}",
+						serializer_base_name(target_ser),
+						target_field.kind
+					));
+				}
+				return Ok(if old_field.encoding_signature == target_field.encoding_signature {
+					ResolvedLeaf::SameEncoding
+				} else {
+					ResolvedLeaf::ChangedEncoding(
+						old_field.encoding_signature.clone(),
+						target_field.encoding_signature.clone(),
+					)
+				});
+			}
+			target_ser = target_field
+				.nested_serializer
+				.as_deref()
+				.ok_or_else(|| format!("{key} has no nested serializer"))?;
+		}
+		Err(format!("{}: empty move rule", old_field.key))
 	}
 }

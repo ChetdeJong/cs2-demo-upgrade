@@ -1,3 +1,4 @@
+use crate::codec::{self, Schema};
 use crate::demo::packet::msg;
 use crate::demo::stringtable::{self, IndexStep, Key, TableFormat};
 use crate::demo::{NetMessage, pb};
@@ -5,6 +6,12 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeSet;
 
 pub const INSTANCE_BASELINE_TABLE: &str = "instancebaseline";
+pub const USERINFO_TABLE: &str = "userinfo";
+pub const ANIM_TASK_TYPES_TABLE: &str = "AnimTaskTypes";
+pub const ANIM_ASSET_DATA_TABLE: &str = "AnimAssetData";
+
+const PLAYER_INFO_USERID_TAG: u32 = 3;
+const LEGACY_USERID_PREFIX: u64 = 0xFF00;
 
 // CSVCMsg_CreateStringTable / CSVCMsg_UpdateStringTable protobuf field tags:
 // https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
@@ -12,6 +19,7 @@ mod create_tag {
 	pub const NAME: u32 = 1;
 	pub const NUM_ENTRIES: u32 = 2;
 	pub const USER_DATA_FIXED_SIZE: u32 = 3;
+	pub const USER_DATA_SIZE: u32 = 4;
 	pub const USER_DATA_SIZE_BITS: u32 = 5;
 	pub const FLAGS: u32 = 6;
 	pub const STRING_DATA: u32 = 7;
@@ -30,7 +38,7 @@ fn read_i32(bytes: &[u8], tag: u32) -> Result<i32> {
 	Ok(pb::get_varint(bytes, tag)?.map_or(0, pb::int32))
 }
 
-fn parse_table_format(payload: &[u8]) -> Result<TableFormat> {
+pub fn parse_table_format(payload: &[u8]) -> Result<TableFormat> {
 	Ok(TableFormat {
 		name: pb::get_str(payload, create_tag::NAME)?.unwrap_or_default().to_string(),
 		flags: read_i32(payload, create_tag::FLAGS)?,
@@ -40,7 +48,7 @@ fn parse_table_format(payload: &[u8]) -> Result<TableFormat> {
 	})
 }
 
-fn decode_create_data(payload: &[u8]) -> Result<(Vec<u8>, i32, bool)> {
+pub fn decode_create_data(payload: &[u8]) -> Result<(Vec<u8>, i32, bool)> {
 	let compressed = read_i32(payload, create_tag::DATA_COMPRESSED)? != 0;
 	let raw = pb::get_bytes(payload, create_tag::STRING_DATA)?.unwrap_or_default();
 	let data = if compressed {
@@ -52,6 +60,25 @@ fn decode_create_data(payload: &[u8]) -> Result<(Vec<u8>, i32, bool)> {
 	};
 	let count = read_i32(payload, create_tag::NUM_ENTRIES)?;
 	Ok((data, count, compressed))
+}
+
+pub fn decode_update_data(payload: &[u8]) -> Result<(i32, &[u8], i32)> {
+	let table_id = read_i32(payload, update_tag::TABLE_ID)?;
+	let count = read_i32(payload, update_tag::NUM_CHANGED_ENTRIES)?;
+	let data = pb::get_bytes(payload, update_tag::STRING_DATA)?.unwrap_or_default();
+	Ok((table_id, data, count))
+}
+
+pub fn parse_baseline_key(key: &[u8]) -> Result<(u32, Option<&str>)> {
+	let text = std::str::from_utf8(key).context("baseline key is not UTF-8")?;
+	let (class_str, suffix) = match text.split_once(':') {
+		Some((c, s)) => (c, Some(s)),
+		None => (text, None),
+	};
+	let class_id = class_str
+		.parse::<u32>()
+		.with_context(|| format!("invalid baseline key {text:?}"))?;
+	Ok((class_id, suffix))
 }
 
 pub enum BaselineEvent<'a> {
@@ -85,15 +112,13 @@ impl BaselineObserver {
 				self.tables.push(format);
 			}
 			msg::SVC_UPDATE_STRING_TABLE => {
-				let table_id = read_i32(&message.payload, update_tag::TABLE_ID)?;
+				let (table_id, data, count) = decode_update_data(&message.payload)?;
 				let format = usize::try_from(table_id)
 					.ok()
 					.and_then(|id| self.tables.get(id))
 					.context("update of unknown string table")?
 					.clone();
 				if format.name == INSTANCE_BASELINE_TABLE {
-					let data = pb::get_bytes(&message.payload, update_tag::STRING_DATA)?.unwrap_or_default();
-					let count = read_i32(&message.payload, update_tag::NUM_CHANGED_ENTRIES)?;
 					Self::emit_entries(data, count, &format, &mut on_event)?;
 				}
 			}
@@ -123,22 +148,158 @@ impl BaselineObserver {
 	}
 }
 
+// Static string table taken from a target build and synthesized as both sign-on create and snapshot entries.
+pub struct ReferenceTable {
+	pub name: String,
+	pub create_payload: Vec<u8>,
+	pub items: Vec<(String, Vec<u8>)>,
+	pub flags: i32,
+}
+
+impl ReferenceTable {
+	pub fn build(
+		name: String,
+		format: &TableFormat,
+		data_compressed: bool,
+		items: Vec<(String, Vec<u8>)>,
+	) -> Result<Self> {
+		let mut entries = Vec::with_capacity(items.len());
+		let mut prev_index = -1;
+		for (idx, (key, value)) in items.iter().enumerate() {
+			let index = idx as i32;
+			let val = if format.fixed_size {
+				Some(stringtable::Value::Fixed(value.clone()))
+			} else if value.is_empty() {
+				None
+			} else {
+				Some(stringtable::Value::Sized {
+					compressed: false,
+					bytes: value.clone(),
+				})
+			};
+			entries.push(stringtable::Entry {
+				index,
+				step: IndexStep::between(prev_index, index)?,
+				key: Some(Key::plain(key.as_bytes())),
+				value: val,
+			});
+			prev_index = index;
+		}
+		let update = stringtable::Update {
+			entries,
+			pad_bits: 0,
+			pad_len: 0,
+		};
+		let stream = stringtable::encode(&update, format)?;
+		let stored = if data_compressed {
+			snap::raw::Encoder::new().compress_vec(&stream)?
+		} else {
+			stream.clone()
+		};
+
+		let mut create_payload = Vec::with_capacity(stored.len() + name.len() + 64);
+		pb::write_bytes_field(&mut create_payload, create_tag::NAME, name.as_bytes());
+		pb::write_varint_field(&mut create_payload, create_tag::NUM_ENTRIES, items.len() as u64);
+		pb::write_varint_field(
+			&mut create_payload,
+			create_tag::USER_DATA_FIXED_SIZE,
+			u64::from(format.fixed_size),
+		);
+		if format.fixed_size {
+			pb::write_varint_field(
+				&mut create_payload,
+				create_tag::USER_DATA_SIZE,
+				u32::try_from(format.size_bits)?.div_ceil(8) as u64,
+			);
+		}
+		pb::write_int32_field(&mut create_payload, create_tag::USER_DATA_SIZE_BITS, format.size_bits);
+		pb::write_int32_field(&mut create_payload, create_tag::FLAGS, format.flags);
+		pb::write_bytes_field(&mut create_payload, create_tag::STRING_DATA, &stored);
+		pb::write_varint_field(&mut create_payload, create_tag::UNCOMPRESSED_SIZE, stream.len() as u64);
+		pb::write_varint_field(
+			&mut create_payload,
+			create_tag::DATA_COMPRESSED,
+			u64::from(data_compressed),
+		);
+		pb::write_varint_field(
+			&mut create_payload,
+			create_tag::USING_VARINT_BITCOUNTS,
+			u64::from(format.varint_bitcounts),
+		);
+
+		Ok(Self {
+			name,
+			create_payload,
+			items,
+			flags: format.flags,
+		})
+	}
+}
+
 pub enum BaselineDecision {
 	Drop,
 	Replace { key: Vec<u8>, data: Vec<u8> },
 }
 
-// Tracks active string tables and `instancebaseline` index compaction across creates, updates, and clears.
+pub fn rewrite_userinfo_value(value: &[u8], counter: &mut u64) -> Result<Option<Vec<u8>>> {
+	if value.is_empty() {
+		return Ok(None);
+	}
+	match pb::get_varint(value, PLAYER_INFO_USERID_TAG)? {
+		Some(id) if id & LEGACY_USERID_PREFIX == LEGACY_USERID_PREFIX => {
+			*counter += 1;
+			Ok(Some(pb::set_varint(value, PLAYER_INFO_USERID_TAG, id & 0xFF)?.0))
+		}
+		_ => Ok(None),
+	}
+}
+
+// Tracks active string tables and rewrites `instancebaseline`, `userinfo`, and reference tables.
 #[derive(Default)]
 pub struct BaselineRewriter {
 	tables: Vec<TableFormat>,
 	removed_slots: BTreeSet<i32>,
+	pub userinfo_ids_rewritten: u64,
 }
 
 impl BaselineRewriter {
+	pub fn has_table(&self, name: &str) -> bool {
+		self.tables.iter().any(|t| t.name == name)
+	}
+
+	pub fn inject_missing_creates(
+		&mut self,
+		messages: &mut Vec<NetMessage>,
+		after_idx: usize,
+		refs: &[&ReferenceTable],
+	) -> Result<bool> {
+		let missing: Vec<&ReferenceTable> = refs.iter().copied().filter(|r| !self.has_table(&r.name)).collect();
+		if missing.is_empty() {
+			return Ok(false);
+		}
+		for r in &missing {
+			self.tables.push(parse_table_format(&r.create_payload)?);
+		}
+		let creates = missing
+			.into_iter()
+			.map(|r| NetMessage::new(msg::SVC_CREATE_STRING_TABLE, r.create_payload.clone()));
+		messages.splice(after_idx + 1..after_idx + 1, creates);
+		Ok(true)
+	}
+
 	pub fn rewrite_message(
 		&mut self,
 		message: &NetMessage,
+		transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
+	) -> Result<Option<(Vec<u8>, u64)>> {
+		self.rewrite_message_full(message, false, &[], transform)
+	}
+
+	pub fn rewrite_message_full(
+		&mut self,
+		message: &NetMessage,
+		rewrite_userinfo: bool,
+		reference_tables: &[&ReferenceTable],
 		mut transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
 	) -> Result<Option<(Vec<u8>, u64)>> {
 		match message.msg_type {
@@ -150,47 +311,47 @@ impl BaselineRewriter {
 			msg::SVC_CREATE_STRING_TABLE => {
 				let format = parse_table_format(&message.payload)?;
 				self.tables.push(format.clone());
-				if format.name != INSTANCE_BASELINE_TABLE {
-					return Ok(None);
+				if let Some(reference) = reference_tables.iter().find(|r| r.name == format.name) {
+					return Ok(Some((reference.create_payload.clone(), 0)));
 				}
-
-				let (decoded_bytes, count, compressed) = decode_create_data(&message.payload)?;
-
-				let (stream, kept_count, removed_count) =
-					self.rewrite_stream(&decoded_bytes, count, &format, &mut transform)?;
-				let stored = if compressed {
-					snap::raw::Encoder::new().compress_vec(&stream)?
-				} else {
-					stream.clone()
-				};
-				let mut edits = [
-					pb::Edit::bytes(create_tag::STRING_DATA, &stored),
-					pb::Edit::varint(create_tag::UNCOMPRESSED_SIZE, stream.len() as u64),
-					pb::Edit::varint(create_tag::NUM_ENTRIES, kept_count as u64),
-				];
-				let patched = pb::set_fields(&message.payload, &mut edits)?;
-				Ok(Some((patched, removed_count)))
+				if format.name == INSTANCE_BASELINE_TABLE {
+					let (decoded_bytes, count, compressed) = decode_create_data(&message.payload)?;
+					let (stream, kept_count, removed_count) =
+						self.rewrite_baseline_stream(&decoded_bytes, count, &format, &mut transform)?;
+					let patched = patch_create_payload(&message.payload, &stream, Some(kept_count), compressed)?;
+					return Ok(Some((patched, removed_count)));
+				}
+				if rewrite_userinfo && format.name == USERINFO_TABLE {
+					let (decoded_bytes, count, compressed) = decode_create_data(&message.payload)?;
+					let stream = self.rewrite_userinfo_stream(&decoded_bytes, count, &format)?;
+					let patched = patch_create_payload(&message.payload, &stream, None, compressed)?;
+					return Ok(Some((patched, 0)));
+				}
+				Ok(None)
 			}
 			msg::SVC_UPDATE_STRING_TABLE => {
-				let table_id = read_i32(&message.payload, update_tag::TABLE_ID)?;
+				let (table_id, data, count) = decode_update_data(&message.payload)?;
 				let format = usize::try_from(table_id)
 					.ok()
 					.and_then(|id| self.tables.get(id))
 					.context("update of unknown string table")?
 					.clone();
-				if format.name != INSTANCE_BASELINE_TABLE {
-					return Ok(None);
+				if format.name == INSTANCE_BASELINE_TABLE {
+					let (stream, kept_count, removed_count) =
+						self.rewrite_baseline_stream(data, count, &format, &mut transform)?;
+					let mut edits = [
+						pb::Edit::bytes(update_tag::STRING_DATA, &stream),
+						pb::Edit::varint(update_tag::NUM_CHANGED_ENTRIES, kept_count as u64),
+					];
+					let patched = pb::set_fields(&message.payload, &mut edits)?;
+					return Ok(Some((patched, removed_count)));
 				}
-
-				let data = pb::get_bytes(&message.payload, update_tag::STRING_DATA)?.unwrap_or_default();
-				let count = read_i32(&message.payload, update_tag::NUM_CHANGED_ENTRIES)?;
-				let (stream, kept_count, removed_count) = self.rewrite_stream(data, count, &format, &mut transform)?;
-				let mut edits = [
-					pb::Edit::bytes(update_tag::STRING_DATA, &stream),
-					pb::Edit::varint(update_tag::NUM_CHANGED_ENTRIES, kept_count as u64),
-				];
-				let patched = pb::set_fields(&message.payload, &mut edits)?;
-				Ok(Some((patched, removed_count)))
+				if rewrite_userinfo && format.name == USERINFO_TABLE {
+					let stream = self.rewrite_userinfo_stream(data, count, &format)?;
+					let (patched, _) = pb::set_bytes(&message.payload, update_tag::STRING_DATA, &stream)?;
+					return Ok(Some((patched, 0)));
+				}
+				Ok(None)
 			}
 			_ => Ok(None),
 		}
@@ -201,7 +362,7 @@ impl BaselineRewriter {
 		old_index - dropped_before
 	}
 
-	fn rewrite_stream(
+	fn rewrite_baseline_stream(
 		&mut self,
 		data: &[u8],
 		count: i32,
@@ -255,26 +416,68 @@ impl BaselineRewriter {
 		let kept = out.entries.len() as i32;
 		Ok((stringtable::encode(&out, format)?, kept, removed_count))
 	}
+
+	fn rewrite_userinfo_stream(&mut self, data: &[u8], count: i32, format: &TableFormat) -> Result<Vec<u8>> {
+		let mut update = stringtable::decode(data, count, format)?;
+		for entry in &mut update.entries {
+			if let Some(val) = &entry.value
+				&& let Some(rewritten) = rewrite_userinfo_value(&val.data()?, &mut self.userinfo_ids_rewritten)?
+			{
+				entry.value = Some(stringtable::Value::Sized {
+					compressed: false,
+					bytes: rewritten,
+				});
+			}
+		}
+		update.pad_bits = 0;
+		update.pad_len = 0;
+		stringtable::encode(&update, format)
+	}
+}
+
+fn patch_create_payload(payload: &[u8], stream: &[u8], count: Option<i32>, compressed: bool) -> Result<Vec<u8>> {
+	let stored = if compressed {
+		snap::raw::Encoder::new().compress_vec(stream)?
+	} else {
+		stream.to_vec()
+	};
+	match count {
+		Some(kept) => {
+			let mut edits = [
+				pb::Edit::bytes(create_tag::STRING_DATA, &stored),
+				pb::Edit::varint(create_tag::UNCOMPRESSED_SIZE, stream.len() as u64),
+				pb::Edit::varint(create_tag::NUM_ENTRIES, kept as u64),
+			];
+			pb::set_fields(payload, &mut edits)
+		}
+		None => {
+			let mut edits = [
+				pb::Edit::bytes(create_tag::STRING_DATA, &stored),
+				pb::Edit::varint(create_tag::UNCOMPRESSED_SIZE, stream.len() as u64),
+			];
+			pb::set_fields(payload, &mut edits)
+		}
+	}
 }
 
 #[derive(Debug, Default)]
-struct SnapshotItem {
-	key: Option<String>,
-	data: Option<Vec<u8>>,
+pub struct SnapshotItem {
+	pub key: Option<String>,
+	pub data: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
-struct SnapshotTable {
-	name: Option<String>,
-	items: Vec<SnapshotItem>,
-	items_clientside: Vec<SnapshotItem>,
-	flags: Option<i32>,
+pub struct SnapshotTable {
+	pub name: Option<String>,
+	pub items: Vec<SnapshotItem>,
+	pub items_clientside: Vec<SnapshotItem>,
+	pub flags: Option<i32>,
 }
 
 // `CDemoStringTables` snapshot codec (used in both `DEM_StringTables` and `DEM_FullPacket`).
 #[derive(Debug, Default)]
-struct StringTableSnapshot {
-	tables: Vec<SnapshotTable>,
+pub struct StringTableSnapshot {
+	pub tables: Vec<SnapshotTable>,
 }
 
 fn utf8_string(bytes: &[u8]) -> Result<String> {
@@ -306,7 +509,7 @@ impl SnapshotItem {
 }
 
 impl StringTableSnapshot {
-	fn decode(bytes: &[u8]) -> Result<Self> {
+	pub fn decode(bytes: &[u8]) -> Result<Self> {
 		let mut snap = Self::default();
 		for field in pb::fields(bytes) {
 			let field = field?;
@@ -329,7 +532,7 @@ impl StringTableSnapshot {
 		Ok(snap)
 	}
 
-	fn encode(&self) -> Vec<u8> {
+	pub fn encode(&self) -> Vec<u8> {
 		let mut out = Vec::new();
 		let mut item_buf = Vec::new();
 		for table in &self.tables {
@@ -355,8 +558,18 @@ impl StringTableSnapshot {
 
 pub fn rewrite_baseline_snapshot(
 	bytes: &[u8],
-	mut transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
+	transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
 ) -> Result<(Vec<u8>, u64)> {
+	let (out, removed, _) = rewrite_snapshot_full(bytes, false, &[], transform)?;
+	Ok((out, removed))
+}
+
+pub fn rewrite_snapshot_full(
+	bytes: &[u8],
+	rewrite_userinfo: bool,
+	reference_tables: &[&ReferenceTable],
+	mut transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
+) -> Result<(Vec<u8>, u64, u64)> {
 	let mut snapshot = StringTableSnapshot::decode(bytes)?;
 	ensure!(
 		snapshot.encode() == bytes,
@@ -364,6 +577,7 @@ pub fn rewrite_baseline_snapshot(
 	);
 
 	let mut removed_count = 0u64;
+	let mut userinfo_ids = 0u64;
 	for table in snapshot
 		.tables
 		.iter_mut()
@@ -386,5 +600,109 @@ pub fn rewrite_baseline_snapshot(
 		}
 	}
 
-	Ok((snapshot.encode(), removed_count))
+	if rewrite_userinfo {
+		for table in snapshot
+			.tables
+			.iter_mut()
+			.filter(|t| t.name.as_deref() == Some(USERINFO_TABLE))
+		{
+			for item in &mut table.items {
+				if let Some(data) = item.data.as_deref()
+					&& let Some(rewritten) = rewrite_userinfo_value(data, &mut userinfo_ids)?
+				{
+					item.data = Some(rewritten);
+				}
+			}
+		}
+	}
+
+	for reference in reference_tables {
+		let items: Vec<SnapshotItem> = reference
+			.items
+			.iter()
+			.map(|(key, data)| SnapshotItem {
+				key: Some(key.clone()),
+				data: Some(data.clone()),
+			})
+			.collect();
+		if let Some(existing) = snapshot
+			.tables
+			.iter_mut()
+			.find(|t| t.name.as_deref() == Some(reference.name.as_str()))
+		{
+			existing.items = items;
+		} else {
+			let insert_at = if reference.name == ANIM_ASSET_DATA_TABLE {
+				snapshot
+					.tables
+					.iter()
+					.position(|t| t.name.as_deref() == Some(ANIM_TASK_TYPES_TABLE))
+					.map_or(snapshot.tables.len(), |idx| idx + 1)
+			} else {
+				snapshot.tables.len()
+			};
+			snapshot.tables.insert(
+				insert_at,
+				SnapshotTable {
+					name: Some(reference.name.clone()),
+					items,
+					items_clientside: Vec::new(),
+					flags: Some(reference.flags),
+				},
+			);
+		}
+	}
+
+	Ok((snapshot.encode(), removed_count, userinfo_ids))
+}
+
+pub fn check_baseline_roundtrip(schema: &Schema, key: &[u8], data: &[u8]) -> Result<()> {
+	let (class_id, _) = parse_baseline_key(key)?;
+	let (fields, pad) = codec::decode_fields(schema, class_id, data)
+		.with_context(|| format!("decode baseline of {}", schema.class_name(class_id)))?;
+	ensure!(
+		codec::encode_fields(&fields, Some(&pad))? == data,
+		"baseline of {} does not re-encode to its bytes",
+		schema.class_name(class_id)
+	);
+	Ok(())
+}
+
+// Tracks `instancebaseline` keys loaded on a seek to each `DEM_FullPacket` checkpoint and verifies
+// subsequent `svc_UpdateStringTable` updates hit matching class keys (issue #44).
+pub struct SeekTable {
+	tick: i32,
+	keys: Vec<String>,
+}
+
+impl SeekTable {
+	pub fn from_snapshot(tick: i32, snapshot: &StringTableSnapshot) -> Option<Self> {
+		let table = snapshot
+			.tables
+			.iter()
+			.find(|t| t.name.as_deref() == Some(INSTANCE_BASELINE_TABLE))?;
+		let keys = table
+			.items
+			.iter()
+			.map(|item| item.key.clone().unwrap_or_default())
+			.collect();
+		Some(Self { tick, keys })
+	}
+
+	pub fn apply_update(&mut self, data: &[u8], count: i32, format: &TableFormat) -> Result<()> {
+		for entry in stringtable::decode(data, count, format)?.entries {
+			let key = entry.key.map(|k| String::from_utf8_lossy(&k.full).into_owned());
+			match (self.keys.get(entry.index as usize), key) {
+				(Some(held), Some(incoming)) => ensure!(
+					*held == incoming,
+					"instancebaseline update at entry {} names class {incoming}; after seek to tick {} client holds class {held}",
+					entry.index,
+					self.tick
+				),
+				(Some(_), None) => {}
+				(None, key) => self.keys.push(key.unwrap_or_default()),
+			}
+		}
+		Ok(())
+	}
 }
