@@ -9,3 +9,6 @@ cs2-demo-upgrade-core = { workspace = true, features = ["pack-assets"] }
 anyhow.workspace = true
 clap.workspace = true
 memmap2.workspace = true
+
+[lints]
+workspace = true
