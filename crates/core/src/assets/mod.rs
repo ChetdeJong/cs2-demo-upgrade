@@ -1,9 +1,15 @@
+use crate::codec::{Bits, FieldValue, Path};
+use crate::demo::stringtable::TableFormat;
 use anyhow::{Context, Result, ensure};
+use std::collections::{BTreeMap, HashSet};
 
 const REF_14089_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14089_reference.bin"));
 const MANIFEST_14089_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14089_manifest.bin"));
 const PHASE2_WEAPONS_14089_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14089_phase2_weapons.bin"));
 const MESH_GROUPS_14089_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14089_mesh_groups.bin"));
+const TARGET_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_target.bin"));
+const REMAP_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_remap.bin"));
+const MESH_GROUPS_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_mesh_groups.bin"));
 
 pub struct Reference14089 {
 	pub patch_version: u32,
@@ -11,6 +17,28 @@ pub struct Reference14089 {
 	pub max_classes: u32,
 	pub send_tables: Vec<u8>,
 	pub class_info: Vec<u8>,
+}
+
+pub struct PackedTable {
+	pub format: TableFormat,
+	pub data_compressed: bool,
+	pub entries: Vec<(String, Vec<u8>)>,
+}
+
+pub struct Target14155 {
+	pub patch_version: u32,
+	pub build_num: u32,
+	pub max_classes: u32,
+	pub send_tables: Vec<u8>,
+	pub class_info: Vec<u8>,
+	pub anim_task_types: PackedTable,
+	pub baseline_defaults: Vec<(String, Vec<FieldValue>)>,
+}
+
+pub struct Remap14155 {
+	pub id_map: BTreeMap<u64, u64>,
+	pub path_map: BTreeMap<u64, String>,
+	pub known_ids: HashSet<u64>,
 }
 
 struct Cursor<'a> {
@@ -23,6 +51,20 @@ impl<'a> Cursor<'a> {
 		Self { data, pos: 0 }
 	}
 
+	fn read_u8(&mut self) -> Result<u8> {
+		let &byte = self.data.get(self.pos).context("packed asset truncated")?;
+		self.pos += 1;
+		Ok(byte)
+	}
+
+	fn read_bool(&mut self) -> Result<bool> {
+		match self.read_u8()? {
+			0 => Ok(false),
+			1 => Ok(true),
+			other => anyhow::bail!("invalid packed bool {other}"),
+		}
+	}
+
 	fn read_u32(&mut self) -> Result<u32> {
 		let bytes = self
 			.data
@@ -30,6 +72,24 @@ impl<'a> Cursor<'a> {
 			.context("packed asset truncated")?;
 		self.pos += 4;
 		Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+	}
+
+	fn read_i32(&mut self) -> Result<i32> {
+		let bytes = self
+			.data
+			.get(self.pos..self.pos + 4)
+			.context("packed asset truncated")?;
+		self.pos += 4;
+		Ok(i32::from_le_bytes(bytes.try_into().unwrap()))
+	}
+
+	fn read_u64(&mut self) -> Result<u64> {
+		let bytes = self
+			.data
+			.get(self.pos..self.pos + 8)
+			.context("packed asset truncated")?;
+		self.pos += 8;
+		Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 	}
 
 	fn read_bytes(&mut self) -> Result<&'a [u8]> {
@@ -45,6 +105,49 @@ impl<'a> Cursor<'a> {
 	fn read_str(&mut self) -> Result<String> {
 		let bytes = self.read_bytes()?;
 		String::from_utf8(bytes.to_vec()).context("packed asset contains invalid UTF-8")
+	}
+
+	fn read_table_header(&mut self, name: &str) -> Result<(TableFormat, bool)> {
+		let flags = self.read_i32()?;
+		let fixed_size = self.read_bool()?;
+		let size_bits = self.read_i32()?;
+		let varint_bitcounts = self.read_bool()?;
+		let data_compressed = self.read_bool()?;
+		Ok((
+			TableFormat {
+				name: name.to_owned(),
+				flags,
+				fixed_size,
+				size_bits,
+				varint_bitcounts,
+			},
+			data_compressed,
+		))
+	}
+
+	fn read_field_values(&mut self) -> Result<Vec<FieldValue>> {
+		let count = self.read_u32()? as usize;
+		let mut out = Vec::with_capacity(count);
+		for _ in 0..count {
+			let depth = usize::from(self.read_u8()?);
+			ensure!((1..=6).contains(&depth), "invalid packed field path depth {depth}");
+			let mut indices = [0i32; 6];
+			for slot in &mut indices[..depth] {
+				*slot = self.read_i32()?;
+			}
+			let bit_len = self.read_u32()? as usize;
+			let bytes = self.read_bytes()?;
+			ensure!(
+				bit_len.div_ceil(8) == bytes.len(),
+				"packed field bit_len {bit_len} does not match byte length {}",
+				bytes.len()
+			);
+			out.push(FieldValue {
+				path: Path::from_slice(&indices[..depth]),
+				value: Bits::from_bytes(bytes, bit_len),
+			});
+		}
+		Ok(out)
 	}
 
 	fn finish(&self) -> Result<()> {
@@ -101,8 +204,8 @@ pub fn phase2_weapons_14089() -> Result<Vec<String>> {
 	load_string_list(PHASE2_WEAPONS_14089_BLOB, "14089_phase2_weapons")
 }
 
-pub fn mesh_groups_14089() -> Result<Vec<(String, Vec<String>)>> {
-	let raw = decompress(MESH_GROUPS_14089_BLOB, "14089_mesh_groups")?;
+fn load_mesh_groups(blob: &[u8], label: &str) -> Result<Vec<(String, Vec<String>)>> {
+	let raw = decompress(blob, label)?;
 	let mut cur = Cursor::new(&raw);
 	let count = cur.read_u32()? as usize;
 	let mut out = Vec::with_capacity(count);
@@ -117,4 +220,104 @@ pub fn mesh_groups_14089() -> Result<Vec<(String, Vec<String>)>> {
 	}
 	cur.finish()?;
 	Ok(out)
+}
+
+pub fn mesh_groups_14089() -> Result<Vec<(String, Vec<String>)>> {
+	load_mesh_groups(MESH_GROUPS_14089_BLOB, "14089_mesh_groups")
+}
+
+pub fn mesh_groups_14155() -> Result<Vec<(String, Vec<String>)>> {
+	load_mesh_groups(MESH_GROUPS_14155_BLOB, "14155_mesh_groups")
+}
+
+pub fn target_14155() -> Result<Target14155> {
+	let raw = decompress(TARGET_14155_BLOB, "14155_target")?;
+	let mut cur = Cursor::new(&raw);
+	let patch_version = cur.read_u32()?;
+	let build_num = cur.read_u32()?;
+	let max_classes = cur.read_u32()?;
+	let send_tables = cur.read_bytes()?.to_vec();
+	let class_info = cur.read_bytes()?.to_vec();
+
+	let (task_fmt, task_compressed) = cur.read_table_header("AnimTaskTypes")?;
+	let task_count = cur.read_u32()? as usize;
+	let mut task_entries = Vec::with_capacity(task_count);
+	for _ in 0..task_count {
+		let key = cur.read_str()?;
+		let data = cur.read_bytes()?.to_vec();
+		task_entries.push((key, data));
+	}
+	let anim_task_types = PackedTable {
+		format: task_fmt,
+		data_compressed: task_compressed,
+		entries: task_entries,
+	};
+
+	let (_anim_fmt, _anim_compressed) = cur.read_table_header("AnimAssetData")?;
+	let worldmodel_graph_key = cur.read_str()?;
+	let _worldmodel_graph_version = cur.read_u32()?;
+	let resource_count = cur.read_u32()? as usize;
+	let mut resources = Vec::with_capacity(resource_count);
+	for _ in 0..resource_count {
+		resources.push(cur.read_str()?);
+	}
+	let character_skeleton_key = cur.read_str()?;
+	let character_skeleton_data = cur.read_bytes()?;
+	ensure!(
+		!worldmodel_graph_key.is_empty()
+			&& !resources.is_empty()
+			&& !character_skeleton_key.is_empty()
+			&& !character_skeleton_data.is_empty(),
+		"14155_target AnimAssetData section is incomplete"
+	);
+
+	let pawn_static_ag2 = cur.read_field_values()?;
+	ensure!(!pawn_static_ag2.is_empty(), "14155_target pawnStaticAg2 is empty");
+
+	let baseline_count = cur.read_u32()? as usize;
+	let mut baseline_defaults = Vec::with_capacity(baseline_count);
+	for _ in 0..baseline_count {
+		let class_name = cur.read_str()?;
+		let fields = cur.read_field_values()?;
+		baseline_defaults.push((class_name, fields));
+	}
+
+	cur.finish()?;
+	Ok(Target14155 {
+		patch_version,
+		build_num,
+		max_classes,
+		send_tables,
+		class_info,
+		anim_task_types,
+		baseline_defaults,
+	})
+}
+
+pub fn remap_14155() -> Result<Remap14155> {
+	let raw = decompress(REMAP_14155_BLOB, "14155_remap")?;
+	let mut cur = Cursor::new(&raw);
+	let path_count = cur.read_u32()? as usize;
+	let mut id_map = BTreeMap::new();
+	let mut path_map = BTreeMap::new();
+	for _ in 0..path_count {
+		let old_id = cur.read_u64()?;
+		let new_id = cur.read_u64()?;
+		let new_path = cur.read_str()?;
+		id_map.insert(old_id, new_id);
+		path_map.insert(old_id, new_path);
+	}
+
+	let known_count = cur.read_u32()? as usize;
+	let mut known_ids = HashSet::with_capacity(known_count);
+	for _ in 0..known_count {
+		known_ids.insert(cur.read_u64()?);
+	}
+
+	cur.finish()?;
+	Ok(Remap14155 {
+		id_map,
+		path_map,
+		known_ids,
+	})
 }

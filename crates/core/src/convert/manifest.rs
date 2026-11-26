@@ -175,6 +175,50 @@ impl Manifest {
 	}
 }
 
+pub enum Edit {
+	Keep,
+	Rename(String),
+	Drop,
+}
+
+pub fn rewrite(stored: &[u8], edit: impl Fn(&str) -> Edit) -> Result<Option<(Vec<u8>, usize)>> {
+	let (_, raw) = unwrap(stored)?;
+	let mut manifest = Manifest::parse(&raw)?;
+	ensure!(
+		manifest.encode()? == raw,
+		"manifest failed decode/encode round-trip before edit"
+	);
+	let mut changed = 0usize;
+	let mut seen = HashSet::with_capacity(manifest.files.len());
+	let mut files = Vec::with_capacity(manifest.files.len());
+	for path in manifest.files.drain(..) {
+		let next = match edit(&path) {
+			Edit::Keep => path,
+			Edit::Rename(renamed) => {
+				changed += 1;
+				renamed
+			}
+			Edit::Drop => {
+				changed += 1;
+				continue;
+			}
+		};
+		if seen.insert(next.clone()) {
+			files.push(next);
+		}
+	}
+	if changed == 0 {
+		return Ok(None);
+	}
+	manifest.files = files;
+	Ok(Some((wrap(&manifest.encode()?), changed)))
+}
+
+pub fn list_files(stored: &[u8]) -> Result<Vec<String>> {
+	let (_, raw) = unwrap(stored)?;
+	Ok(Manifest::parse(&raw)?.files)
+}
+
 pub fn append_missing(stored: &[u8], additions: &[String]) -> Result<(Vec<u8>, u64)> {
 	let (_, raw) = unwrap(stored)?;
 	let mut manifest = Manifest::parse(&raw)?;

@@ -1,7 +1,11 @@
+use crate::codec::{Bits, FieldValue, Path, Schema};
+use crate::convert::field_ops::{self, FieldEditor};
+use crate::convert::schema_map::{NamedSchema, PAWN_CLASS_NAME};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const RESOURCE_ID_SEED: u64 = 0xEDAB_CDEF;
+const MODEL_STATE_PREFIX: &str = "m_skeletonInstance.m_modelState";
 
 // Source 2 resource IDs use MurmurHash64B over the lowercase path without the compiled `_c` suffix.
 fn murmur64b(data: &[u8], seed: u64) -> u64 {
@@ -109,4 +113,161 @@ pub fn load_body_group_map(entries: &[(String, Vec<String>)]) -> Result<HashMap<
 		map.insert(resource_id(path), BodyGroupLayout::parse(path, mesh_names)?);
 	}
 	Ok(map)
+}
+
+#[derive(Clone, Copy)]
+struct AppearancePaths {
+	pawn_class: u32,
+	model: Path,
+	mesh_mask: Path,
+	body_group_choices: Path,
+	has_defuser: Path,
+	econ_gloves: Path,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PawnAppearance {
+	model_id: u64,
+	has_defuser: bool,
+	has_custom_gloves: bool,
+}
+
+// Recomputes pawn `m_MeshGroupMask` and `m_nBodyGroupChoices` from model mesh-group layouts,
+// defuser state, and custom gloves while keeping `DEM_FullPacket` checkpoints isolated.
+pub struct PawnAppearanceTracker<'a> {
+	target_schema: &'a Schema,
+	layouts: HashMap<u64, BodyGroupLayout>,
+	paths: Option<AppearancePaths>,
+	baseline: PawnAppearance,
+	live_pawns: BTreeMap<i32, PawnAppearance>,
+	unknown_models: u64,
+}
+
+impl<'a> PawnAppearanceTracker<'a> {
+	pub fn new(target_schema: &'a Schema, target_named: &NamedSchema, layouts: HashMap<u64, BodyGroupLayout>) -> Self {
+		let paths = target_named.class_id(PAWN_CLASS_NAME).and_then(|pawn_class| {
+			let model_key = format!("{MODEL_STATE_PREFIX}/m_hModel");
+			let mask_key = format!("{MODEL_STATE_PREFIX}/m_MeshGroupMask");
+			let choices_key = format!("{MODEL_STATE_PREFIX}/m_nBodyGroupChoices");
+			Some(AppearancePaths {
+				pawn_class,
+				model: target_named.find_path(pawn_class, &["CBodyComponent", &model_key])?,
+				mesh_mask: target_named.find_path(pawn_class, &["CBodyComponent", &mask_key])?,
+				body_group_choices: target_named.find_path(pawn_class, &["CBodyComponent", &choices_key])?,
+				has_defuser: target_named.find_path(pawn_class, &["m_pItemServices", "m_bHasDefuser"])?,
+				econ_gloves: target_named.find_path(pawn_class, &["m_EconGloves/m_iItemDefinitionIndex"])?,
+			})
+		});
+		Self {
+			target_schema,
+			layouts,
+			paths,
+			baseline: PawnAppearance::default(),
+			live_pawns: BTreeMap::new(),
+			unknown_models: 0,
+		}
+	}
+
+	pub fn is_pawn_class(&self, target_class: u32) -> bool {
+		self.paths.is_some_and(|p| p.pawn_class == target_class)
+	}
+
+	pub fn record_baseline(&mut self, target_class: u32, fields: &[FieldValue]) -> Result<()> {
+		let Some(paths) = self.paths.filter(|p| p.pawn_class == target_class) else {
+			return Ok(());
+		};
+		let mut appearance = PawnAppearance::default();
+		for field in fields {
+			if field.path == paths.model {
+				appearance.model_id =
+					field_ops::decode_u64(self.target_schema, target_class, &paths.model, &field.value)?;
+			} else if field.path == paths.has_defuser {
+				appearance.has_defuser =
+					field_ops::decode_u64(self.target_schema, target_class, &paths.has_defuser, &field.value)? != 0;
+			} else if field.path == paths.econ_gloves {
+				appearance.has_custom_gloves =
+					field_ops::decode_u64(self.target_schema, target_class, &paths.econ_gloves, &field.value)? != 0;
+			}
+		}
+		self.baseline = appearance;
+		Ok(())
+	}
+
+	fn compute_mask_and_choices(&self, appearance: PawnAppearance) -> Option<(u64, Vec<u32>)> {
+		let layout = self.layouts.get(&appearance.model_id)?;
+		let mut choices = vec![0u32; layout.group_count()];
+		if let Some(group) = layout.group_index("defusekit") {
+			choices[group] = u32::from(appearance.has_defuser);
+		}
+		if let Some(group) = layout.group_index("default_gloves") {
+			choices[group] = u32::from(appearance.has_custom_gloves);
+		}
+		if let Some(group) = layout.group_index("first_or_third_person") {
+			// Layouts without a hide-gloves variant use choice 1 for `firstperson_default`.
+			choices[group] = u32::from(appearance.has_custom_gloves && layout.choice_count(group) > 2);
+		}
+		Some((layout.mask_for_choices(&choices), choices))
+	}
+
+	pub fn apply_to_entity(
+		&mut self,
+		entity_index: i32,
+		target_class: u32,
+		fields: &mut Vec<FieldValue>,
+		is_create: bool,
+		is_full_packet: bool,
+	) -> Result<()> {
+		let Some(paths) = self.paths.filter(|p| p.pawn_class == target_class) else {
+			return Ok(());
+		};
+
+		let mut appearance = if is_create {
+			self.baseline
+		} else {
+			self.live_pawns.get(&entity_index).copied().unwrap_or(self.baseline)
+		};
+		let mut touched = is_create;
+
+		for field in fields.iter() {
+			if field.path == paths.model {
+				appearance.model_id =
+					field_ops::decode_u64(self.target_schema, target_class, &paths.model, &field.value)?;
+			} else if field.path == paths.has_defuser {
+				appearance.has_defuser =
+					field_ops::decode_u64(self.target_schema, target_class, &paths.has_defuser, &field.value)? != 0;
+			} else if field.path == paths.econ_gloves {
+				appearance.has_custom_gloves =
+					field_ops::decode_u64(self.target_schema, target_class, &paths.econ_gloves, &field.value)? != 0;
+			} else if field.path != paths.mesh_mask
+				&& !field.path.as_slice().starts_with(paths.body_group_choices.as_slice())
+			{
+				continue;
+			}
+			touched = true;
+		}
+
+		if !is_full_packet {
+			self.live_pawns.insert(entity_index, appearance);
+		}
+		if !touched {
+			return Ok(());
+		}
+
+		match self.compute_mask_and_choices(appearance) {
+			Some((mask, choices)) => {
+				let mut editor = FieldEditor::new(fields);
+				editor.upsert(paths.mesh_mask, Bits::varint(mask));
+				editor.set_body_group_choices(&paths.body_group_choices, &choices);
+			}
+			None if appearance.model_id != 0 => {
+				self.unknown_models += 1;
+			}
+			None => {}
+		}
+		Ok(())
+	}
+
+	pub fn unknown_model_count(&self) -> u64 {
+		self.unknown_models
+	}
 }

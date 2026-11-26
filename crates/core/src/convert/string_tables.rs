@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "pack-assets"), allow(dead_code, unused_imports))]
+
 use crate::codec::{self, Schema};
 use crate::demo::packet::msg;
 use crate::demo::stringtable::{self, IndexStep, Key, TableFormat};
@@ -6,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeSet;
 
 pub const INSTANCE_BASELINE_TABLE: &str = "instancebaseline";
-pub const USERINFO_TABLE: &str = "userinfo";
+pub(crate) const USERINFO_TABLE: &str = "userinfo";
 pub const ANIM_TASK_TYPES_TABLE: &str = "AnimTaskTypes";
 pub const ANIM_ASSET_DATA_TABLE: &str = "AnimAssetData";
 
@@ -81,19 +83,19 @@ pub fn parse_baseline_key(key: &[u8]) -> Result<(u32, Option<&str>)> {
 	Ok((class_id, suffix))
 }
 
-pub enum BaselineEvent<'a> {
+pub(crate) enum BaselineEvent<'a> {
 	Cleared,
 	Entry { key: &'a [u8], data: &'a [u8] },
 }
 
 // Follows live `instancebaseline` string-table messages without rewriting them.
 #[derive(Default)]
-pub struct BaselineObserver {
+pub(crate) struct BaselineObserver {
 	tables: Vec<TableFormat>,
 }
 
 impl BaselineObserver {
-	pub fn observe_message(
+	pub(crate) fn observe_message(
 		&mut self,
 		message: &NetMessage,
 		mut on_event: impl FnMut(BaselineEvent<'_>) -> Result<()>,
@@ -149,15 +151,15 @@ impl BaselineObserver {
 }
 
 // Static string table taken from a target build and synthesized as both sign-on create and snapshot entries.
-pub struct ReferenceTable {
-	pub name: String,
-	pub create_payload: Vec<u8>,
-	pub items: Vec<(String, Vec<u8>)>,
-	pub flags: i32,
+pub(crate) struct ReferenceTable {
+	pub(crate) name: String,
+	pub(crate) create_payload: Vec<u8>,
+	pub(crate) items: Vec<(String, Vec<u8>)>,
+	pub(crate) flags: i32,
 }
 
 impl ReferenceTable {
-	pub fn build(
+	pub(crate) fn build(
 		name: String,
 		format: &TableFormat,
 		data_compressed: bool,
@@ -236,18 +238,17 @@ impl ReferenceTable {
 	}
 }
 
-pub enum BaselineDecision {
+pub(crate) enum BaselineDecision {
 	Drop,
 	Replace { key: Vec<u8>, data: Vec<u8> },
 }
 
-pub fn rewrite_userinfo_value(value: &[u8], counter: &mut u64) -> Result<Option<Vec<u8>>> {
+pub(crate) fn rewrite_userinfo_value(value: &[u8]) -> Result<Option<Vec<u8>>> {
 	if value.is_empty() {
 		return Ok(None);
 	}
 	match pb::get_varint(value, PLAYER_INFO_USERID_TAG)? {
 		Some(id) if id & LEGACY_USERID_PREFIX == LEGACY_USERID_PREFIX => {
-			*counter += 1;
 			Ok(Some(pb::set_varint(value, PLAYER_INFO_USERID_TAG, id & 0xFF)?.0))
 		}
 		_ => Ok(None),
@@ -256,18 +257,17 @@ pub fn rewrite_userinfo_value(value: &[u8], counter: &mut u64) -> Result<Option<
 
 // Tracks active string tables and rewrites `instancebaseline`, `userinfo`, and reference tables.
 #[derive(Default)]
-pub struct BaselineRewriter {
+pub(crate) struct BaselineRewriter {
 	tables: Vec<TableFormat>,
 	removed_slots: BTreeSet<i32>,
-	pub userinfo_ids_rewritten: u64,
 }
 
 impl BaselineRewriter {
-	pub fn has_table(&self, name: &str) -> bool {
+	pub(crate) fn has_table(&self, name: &str) -> bool {
 		self.tables.iter().any(|t| t.name == name)
 	}
 
-	pub fn inject_missing_creates(
+	pub(crate) fn inject_missing_creates(
 		&mut self,
 		messages: &mut Vec<NetMessage>,
 		after_idx: usize,
@@ -287,21 +287,13 @@ impl BaselineRewriter {
 		Ok(true)
 	}
 
-	pub fn rewrite_message(
-		&mut self,
-		message: &NetMessage,
-		transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
-	) -> Result<Option<(Vec<u8>, u64)>> {
-		self.rewrite_message_full(message, false, &[], transform)
-	}
-
-	pub fn rewrite_message_full(
+	pub(crate) fn rewrite_message(
 		&mut self,
 		message: &NetMessage,
 		rewrite_userinfo: bool,
 		reference_tables: &[&ReferenceTable],
 		mut transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
-	) -> Result<Option<(Vec<u8>, u64)>> {
+	) -> Result<Option<Vec<u8>>> {
 		match message.msg_type {
 			msg::SVC_CLEAR_ALL_STRING_TABLES => {
 				self.tables.clear();
@@ -312,20 +304,20 @@ impl BaselineRewriter {
 				let format = parse_table_format(&message.payload)?;
 				self.tables.push(format.clone());
 				if let Some(reference) = reference_tables.iter().find(|r| r.name == format.name) {
-					return Ok(Some((reference.create_payload.clone(), 0)));
+					return Ok(Some(reference.create_payload.clone()));
 				}
 				if format.name == INSTANCE_BASELINE_TABLE {
 					let (decoded_bytes, count, compressed) = decode_create_data(&message.payload)?;
-					let (stream, kept_count, removed_count) =
+					let (stream, kept_count) =
 						self.rewrite_baseline_stream(&decoded_bytes, count, &format, &mut transform)?;
 					let patched = patch_create_payload(&message.payload, &stream, Some(kept_count), compressed)?;
-					return Ok(Some((patched, removed_count)));
+					return Ok(Some(patched));
 				}
 				if rewrite_userinfo && format.name == USERINFO_TABLE {
 					let (decoded_bytes, count, compressed) = decode_create_data(&message.payload)?;
 					let stream = self.rewrite_userinfo_stream(&decoded_bytes, count, &format)?;
 					let patched = patch_create_payload(&message.payload, &stream, None, compressed)?;
-					return Ok(Some((patched, 0)));
+					return Ok(Some(patched));
 				}
 				Ok(None)
 			}
@@ -337,19 +329,18 @@ impl BaselineRewriter {
 					.context("update of unknown string table")?
 					.clone();
 				if format.name == INSTANCE_BASELINE_TABLE {
-					let (stream, kept_count, removed_count) =
-						self.rewrite_baseline_stream(data, count, &format, &mut transform)?;
+					let (stream, kept_count) = self.rewrite_baseline_stream(data, count, &format, &mut transform)?;
 					let mut edits = [
 						pb::Edit::bytes(update_tag::STRING_DATA, &stream),
 						pb::Edit::varint(update_tag::NUM_CHANGED_ENTRIES, kept_count as u64),
 					];
 					let patched = pb::set_fields(&message.payload, &mut edits)?;
-					return Ok(Some((patched, removed_count)));
+					return Ok(Some(patched));
 				}
 				if rewrite_userinfo && format.name == USERINFO_TABLE {
 					let stream = self.rewrite_userinfo_stream(data, count, &format)?;
 					let (patched, _) = pb::set_bytes(&message.payload, update_tag::STRING_DATA, &stream)?;
-					return Ok(Some((patched, 0)));
+					return Ok(Some(patched));
 				}
 				Ok(None)
 			}
@@ -368,7 +359,7 @@ impl BaselineRewriter {
 		count: i32,
 		format: &TableFormat,
 		transform: &mut impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
-	) -> Result<(Vec<u8>, i32, u64)> {
+	) -> Result<(Vec<u8>, i32)> {
 		let update = stringtable::decode(data, count, format)?;
 		let mut out = stringtable::Update {
 			entries: Vec::with_capacity(update.entries.len()),
@@ -376,7 +367,6 @@ impl BaselineRewriter {
 			pad_len: 0,
 		};
 		let mut prev_index = -1;
-		let mut removed_count = 0u64;
 
 		for entry in update.entries {
 			ensure!(
@@ -390,7 +380,6 @@ impl BaselineRewriter {
 			match transform(&key.full, &val.data()?)? {
 				BaselineDecision::Drop => {
 					self.removed_slots.insert(entry.index);
-					removed_count += 1;
 				}
 				BaselineDecision::Replace {
 					key: new_key,
@@ -414,14 +403,14 @@ impl BaselineRewriter {
 		}
 
 		let kept = out.entries.len() as i32;
-		Ok((stringtable::encode(&out, format)?, kept, removed_count))
+		Ok((stringtable::encode(&out, format)?, kept))
 	}
 
 	fn rewrite_userinfo_stream(&mut self, data: &[u8], count: i32, format: &TableFormat) -> Result<Vec<u8>> {
 		let mut update = stringtable::decode(data, count, format)?;
 		for entry in &mut update.entries {
 			if let Some(val) = &entry.value
-				&& let Some(rewritten) = rewrite_userinfo_value(&val.data()?, &mut self.userinfo_ids_rewritten)?
+				&& let Some(rewritten) = rewrite_userinfo_value(&val.data()?)?
 			{
 				entry.value = Some(stringtable::Value::Sized {
 					compressed: false,
@@ -461,23 +450,23 @@ fn patch_create_payload(payload: &[u8], stream: &[u8], count: Option<i32>, compr
 }
 
 #[derive(Debug, Default)]
-pub struct SnapshotItem {
-	pub key: Option<String>,
-	pub data: Option<Vec<u8>>,
+pub(crate) struct SnapshotItem {
+	pub(crate) key: Option<String>,
+	pub(crate) data: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
-pub struct SnapshotTable {
-	pub name: Option<String>,
-	pub items: Vec<SnapshotItem>,
-	pub items_clientside: Vec<SnapshotItem>,
-	pub flags: Option<i32>,
+pub(crate) struct SnapshotTable {
+	pub(crate) name: Option<String>,
+	pub(crate) items: Vec<SnapshotItem>,
+	pub(crate) items_clientside: Vec<SnapshotItem>,
+	pub(crate) flags: Option<i32>,
 }
 
 // `CDemoStringTables` snapshot codec (used in both `DEM_StringTables` and `DEM_FullPacket`).
 #[derive(Debug, Default)]
-pub struct StringTableSnapshot {
-	pub tables: Vec<SnapshotTable>,
+pub(crate) struct StringTableSnapshot {
+	pub(crate) tables: Vec<SnapshotTable>,
 }
 
 fn utf8_string(bytes: &[u8]) -> Result<String> {
@@ -556,28 +545,18 @@ impl StringTableSnapshot {
 	}
 }
 
-pub fn rewrite_baseline_snapshot(
-	bytes: &[u8],
-	transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
-) -> Result<(Vec<u8>, u64)> {
-	let (out, removed, _) = rewrite_snapshot_full(bytes, false, &[], transform)?;
-	Ok((out, removed))
-}
-
-pub fn rewrite_snapshot_full(
+pub(crate) fn rewrite_snapshot(
 	bytes: &[u8],
 	rewrite_userinfo: bool,
 	reference_tables: &[&ReferenceTable],
 	mut transform: impl FnMut(&[u8], &[u8]) -> Result<BaselineDecision>,
-) -> Result<(Vec<u8>, u64, u64)> {
+) -> Result<Vec<u8>> {
 	let mut snapshot = StringTableSnapshot::decode(bytes)?;
 	ensure!(
 		snapshot.encode() == bytes,
 		"string table snapshot failed canonical protobuf round-trip"
 	);
 
-	let mut removed_count = 0u64;
-	let mut userinfo_ids = 0u64;
 	for table in snapshot
 		.tables
 		.iter_mut()
@@ -587,7 +566,7 @@ pub fn rewrite_snapshot_full(
 			let key = item.key.as_deref().unwrap_or("");
 			let data = item.data.as_deref().unwrap_or(&[]);
 			match transform(key.as_bytes(), data)? {
-				BaselineDecision::Drop => removed_count += 1,
+				BaselineDecision::Drop => {}
 				BaselineDecision::Replace {
 					key: new_key,
 					data: new_data,
@@ -608,7 +587,7 @@ pub fn rewrite_snapshot_full(
 		{
 			for item in &mut table.items {
 				if let Some(data) = item.data.as_deref()
-					&& let Some(rewritten) = rewrite_userinfo_value(data, &mut userinfo_ids)?
+					&& let Some(rewritten) = rewrite_userinfo_value(data)?
 				{
 					item.data = Some(rewritten);
 				}
@@ -653,10 +632,10 @@ pub fn rewrite_snapshot_full(
 		}
 	}
 
-	Ok((snapshot.encode(), removed_count, userinfo_ids))
+	Ok(snapshot.encode())
 }
 
-pub fn check_baseline_roundtrip(schema: &Schema, key: &[u8], data: &[u8]) -> Result<()> {
+pub(crate) fn check_baseline_roundtrip(schema: &Schema, key: &[u8], data: &[u8]) -> Result<()> {
 	let (class_id, _) = parse_baseline_key(key)?;
 	let (fields, pad) = codec::decode_fields(schema, class_id, data)
 		.with_context(|| format!("decode baseline of {}", schema.class_name(class_id)))?;
@@ -670,7 +649,7 @@ pub fn check_baseline_roundtrip(schema: &Schema, key: &[u8], data: &[u8]) -> Res
 
 // Tracks `instancebaseline` keys loaded on a seek to each `DEM_FullPacket` checkpoint and verifies
 // subsequent `svc_UpdateStringTable` updates hit matching class keys (issue #44).
-pub struct SeekTable {
+pub(crate) struct SeekTable {
 	tick: i32,
 	keys: Vec<String>,
 }

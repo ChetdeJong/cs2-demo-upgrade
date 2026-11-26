@@ -4,15 +4,17 @@ mod weapon_anim;
 
 use crate::assets::{self, Reference14089};
 use crate::codec::{self, Command, EntityClasses, Entry, Schema};
+use crate::convert::Verify;
+use crate::convert::common::{BaselinePair, is_animation_frame, patch_file_header, patch_server_info};
 use crate::convert::field_ops;
 use crate::convert::manifest;
 use crate::convert::port_14089::entity_patch::{
 	EntityCreateHistory, NativeExtras, OutputVerifier, patch_silenced_shot,
 };
-use crate::convert::port_14089::pawn_state::{PawnAppearanceTracker, PawnVelocityTracker};
+use crate::convert::port_14089::pawn_state::PawnVelocityTracker;
 use crate::convert::port_14089::weapon_anim::WeaponAnimTracker;
 use crate::convert::progress::{self, Progress};
-use crate::convert::resource;
+use crate::convert::resource::{self, PawnAppearanceTracker};
 use crate::convert::schema_map::{NamedSchema, SchemaMapper, SchemaRules};
 use crate::convert::string_tables::{self, BaselineDecision, BaselineRewriter};
 use crate::demo::packet::{self, field, msg};
@@ -41,18 +43,13 @@ pub enum AnimationFrames {
 
 #[derive(Default, Debug)]
 pub struct Report {
-	pub patch_from: i32,
 	pub frames: usize,
 	pub bytes_out: u64,
-	pub entities_removed: BTreeMap<String, u64>,
-	pub baselines_removed: u64,
-	pub animation_frames_removed: u64,
-	pub states_written: BTreeMap<u32, u64>,
+	pub entities_removed: u64,
 	pub fields_copied: u64,
 	pub fields_requantised: u64,
-	pub fields_dropped: BTreeMap<String, u64>,
+	pub fields_dropped: u64,
 	pub models_remapped: u64,
-	pub manifest_added: u64,
 	pub unknown_pawn_models: u64,
 }
 
@@ -94,24 +91,6 @@ impl TargetBundle {
 	}
 }
 
-fn is_animation_frame(frame_cmd: u32) -> bool {
-	matches!(frame_cmd, cmd::ANIMATION_DATA | cmd::ANIMATION_HEADER)
-}
-
-fn parse_baseline_key(key: &[u8]) -> Result<(u32, Option<&str>)> {
-	let text = std::str::from_utf8(key).context("baseline key is not UTF-8")?;
-	let (class_str, suffix) = match text.split_once(':') {
-		Some((c, s)) => (c, Some(s)),
-		None => (text, None),
-	};
-	let class_id = class_str
-		.parse::<u32>()
-		.with_context(|| format!("invalid baseline key {text:?}"))?;
-	Ok((class_id, suffix))
-}
-
-type BaselinePair = (Vec<u8>, Vec<u8>);
-
 struct Port14089<'a> {
 	target: &'a TargetBundle,
 	source_schema: &'a Schema,
@@ -124,6 +103,7 @@ struct Port14089<'a> {
 	pawn_appearance: PawnAppearanceTracker<'a>,
 	native_extras: NativeExtras<'a>,
 	output_verifier: OutputVerifier<'a>,
+	verify: Verify,
 	source_classes: EntityClasses,
 	output_classes: EntityClasses,
 	server_tick: u32,
@@ -139,7 +119,6 @@ impl<'a> Port14089<'a> {
 		target: &'a TargetBundle,
 		source_schema: &'a Schema,
 		source_named: &'a NamedSchema,
-		patch_from: i32,
 		total_frames: usize,
 	) -> Result<Self> {
 		let mapper = SchemaMapper::new(
@@ -160,10 +139,12 @@ impl<'a> Port14089<'a> {
 			.collect();
 
 		let report = Report {
-			patch_from,
 			frames: total_frames,
 			..Default::default()
 		};
+
+		let mesh_groups = resource::load_body_group_map(&assets::mesh_groups_14089()?)?;
+		let pawn_appearance = PawnAppearanceTracker::new(&target.schema, &target.named, mesh_groups);
 
 		Ok(Self {
 			target,
@@ -174,7 +155,7 @@ impl<'a> Port14089<'a> {
 			baseline_cache: HashMap::new(),
 			weapon_anim: WeaponAnimTracker::new(source_schema, source_named, &target.named),
 			pawn_velocity: PawnVelocityTracker::new(source_schema, source_named, &target.named)?,
-			pawn_appearance: PawnAppearanceTracker::new(&target.schema, &target.named)?,
+			pawn_appearance,
 			native_extras: NativeExtras::new(source_named, &target.named)?,
 			output_verifier: OutputVerifier::new(
 				&target.schema,
@@ -182,6 +163,7 @@ impl<'a> Port14089<'a> {
 				REMOVED_CLASSES,
 				target.weapon_model_map.clone(),
 			),
+			verify: Verify::Off,
 			source_classes: EntityClasses::default(),
 			output_classes: EntityClasses::default(),
 			server_tick: 0,
@@ -194,34 +176,17 @@ impl<'a> Port14089<'a> {
 	}
 
 	fn patch_file_header(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-		let (patched, replaced) = pb::set_varint(data, field::FILE_HEADER_PATCH_VERSION, u64::from(TARGET_PATCH))?;
-		ensure!(replaced == 1, "DEM_FileHeader has {replaced} patch_version fields");
-		let (patched, _) = pb::set_varint(
-			&patched,
-			field::FILE_HEADER_BUILD_NUM,
-			u64::from(self.target.reference.build_num),
-		)?;
-		ensure!(
-			pb::get_varint(&patched, field::FILE_HEADER_PATCH_VERSION)? == Some(u64::from(TARGET_PATCH)),
-			"output header patch_version mismatch"
-		);
+		let patched = patch_file_header(data, TARGET_PATCH, self.target.reference.build_num)?;
 		self.headers_patched += 1;
 		Ok(patched)
 	}
 
 	fn patch_server_info(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
 		self.server_infos_patched += 1;
-		let (patched, replaced) = pb::set_varint(payload, field::SERVER_INFO_PROTOCOL, u64::from(TARGET_PATCH))?;
-		ensure!(replaced == 1, "svc_ServerInfo has {replaced} protocol fields");
-		let (patched, _) = pb::set_varint(
-			&patched,
-			field::SERVER_INFO_MAX_CLASSES,
-			u64::from(self.target.reference.max_classes),
-		)?;
+		let patched = patch_server_info(payload, TARGET_PATCH, self.target.reference.max_classes)?;
 		match pb::get_bytes(&patched, field::SERVER_INFO_GAME_SESSION_MANIFEST)? {
 			Some(stored) => {
-				let (updated, added) = manifest::append_missing(stored, &self.target.manifest_additions)?;
-				self.report.manifest_added += added;
+				let (updated, _) = manifest::append_missing(stored, &self.target.manifest_additions)?;
 				Ok(pb::set_bytes(&patched, field::SERVER_INFO_GAME_SESSION_MANIFEST, &updated)?.0)
 			}
 			None => Ok(patched),
@@ -234,7 +199,7 @@ impl<'a> Port14089<'a> {
 		data: &[u8],
 		record_pawn_baseline: bool,
 	) -> Result<BaselineDecision> {
-		let (source_class, suffix) = parse_baseline_key(key)?;
+		let (source_class, suffix) = string_tables::parse_baseline_key(key)?;
 		if self.dropped_classes.contains(&source_class) {
 			return Ok(BaselineDecision::Drop);
 		}
@@ -248,13 +213,15 @@ impl<'a> Port14089<'a> {
 			self.native_extras.apply_to_baseline(target_class, &mut target_fields);
 
 			let encoded = codec::encode_fields(&target_fields, None)?;
-			let (roundtrip, _) =
-				codec::decode_fields(&self.target.schema, target_class, &encoded).context("decode ported baseline")?;
-			ensure!(
-				roundtrip == target_fields,
-				"ported baseline for {} failed decode-back check",
-				self.source_schema.class_name(source_class)
-			);
+			if self.verify == Verify::On {
+				let (roundtrip, _) = codec::decode_fields(&self.target.schema, target_class, &encoded)
+					.context("decode ported baseline")?;
+				ensure!(
+					roundtrip == target_fields,
+					"ported baseline for {} failed decode-back check",
+					self.source_schema.class_name(source_class)
+				);
+			}
 
 			let formatted_key = match suffix {
 				Some(s) => format!("{target_class}:{s}").into_bytes(),
@@ -278,10 +245,7 @@ impl<'a> Port14089<'a> {
 	}
 
 	fn rewrite_snapshot(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
-		let (rewritten, removed) =
-			string_tables::rewrite_baseline_snapshot(bytes, |k, v| self.convert_baseline_entry(k, v, false))?;
-		self.report.baselines_removed += removed;
-		Ok(rewritten)
+		string_tables::rewrite_snapshot(bytes, false, &[], |k, v| self.convert_baseline_entry(k, v, false))
 	}
 
 	fn port_packet_frame(
@@ -316,15 +280,10 @@ impl<'a> Port14089<'a> {
 					if !is_full_packet =>
 				{
 					let mut baselines = std::mem::take(&mut self.baselines);
-					let result = baselines.rewrite_message(message, |k, v| self.convert_baseline_entry(k, v, true));
+					let result =
+						baselines.rewrite_message(message, false, &[], |k, v| self.convert_baseline_entry(k, v, true));
 					self.baselines = baselines;
-					match result? {
-						Some((payload, removed)) => {
-							self.report.baselines_removed += removed;
-							Some(payload)
-						}
-						None => None,
-					}
+					result?
 				}
 				msg::SVC_PACKET_ENTITIES => Some(self.port_entity_message(
 					message,
@@ -377,8 +336,7 @@ impl<'a> Port14089<'a> {
 				};
 				let drop = class_id.is_some_and(|c| self.dropped_classes.contains(&c));
 				if drop && matches!(entry.command, Command::Create { .. }) {
-					let name = self.source_schema.class_name(class_id.unwrap_or_default());
-					*self.report.entities_removed.entry(name.to_string()).or_default() += 1;
+					self.report.entities_removed += 1;
 				}
 				!drop
 			})
@@ -439,14 +397,8 @@ impl<'a> Port14089<'a> {
 		}
 
 		// 4. Inject synthesized weapon animation states and pawn velocities.
-		self.weapon_anim.inject_states(
-			&mut converted,
-			&restarted_weapons,
-			live_source,
-			&self.mapper,
-			has_pvs,
-			&mut self.report.states_written,
-		)?;
+		self.weapon_anim
+			.inject_states(&mut converted, &restarted_weapons, live_source, &self.mapper, has_pvs)?;
 		if is_full_packet {
 			self.pawn_velocity.inject_checkpoint_velocities(&mut converted);
 		}
@@ -464,12 +416,14 @@ impl<'a> Port14089<'a> {
 			std::mem::take(&mut self.output_classes)
 		};
 		live_output.follow(&converted)?;
-		self.output_verifier.verify_entries(&converted, &live_output)?;
+		if self.verify == Verify::On {
+			self.output_verifier.verify_entries(&converted, &live_output)?;
+		}
 		if !is_full_packet {
 			self.output_classes = live_output;
 		}
 
-		// 7. Re-encode under the 14089 schema (full decode-back verification runs post-write via `check_output`).
+		// 7. Re-encode under the 14089 schema (with `Verify::On`, full decode-back runs post-write via `check_output`).
 		let (encoded, field_bits) = codec::encode_message_entities(
 			&self.target.schema,
 			&message.payload,
@@ -517,7 +471,7 @@ impl<'a> Port14089<'a> {
 		self.report.bytes_out = bytes_out;
 		self.report.fields_copied = self.mapper.stats.fields_copied;
 		self.report.fields_requantised = self.mapper.stats.fields_requantised;
-		self.report.fields_dropped = self.mapper.dropped_fields();
+		self.report.fields_dropped = self.mapper.stats.fields_dropped;
 		self.report.models_remapped = self.mapper.stats.resources_remapped;
 		self.report.unknown_pawn_models = self.pawn_appearance.unknown_model_count();
 		Ok(self.report)
@@ -528,6 +482,7 @@ pub fn run<W: Write + Seek>(
 	src: &Demo<'_>,
 	out: W,
 	animation: AnimationFrames,
+	verify: Verify,
 	on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(W, Report)> {
 	let patch_from = demo::patch_version(src)?;
@@ -543,7 +498,8 @@ pub fn run<W: Write + Seek>(
 	let target = TargetBundle::load()?;
 	let source_schema = Schema::from_demo(src)?;
 	let source_named = NamedSchema::from_schema(&source_schema)?;
-	let mut port = Port14089::new(&target, &source_schema, &source_named, patch_from, src.frames.len())?;
+	let mut port = Port14089::new(&target, &source_schema, &source_named, src.frames.len())?;
+	port.verify = verify;
 
 	// Only classes missing in 14089 carry animation frames to drop; REMOVED_CLASSES have none.
 	let missing_in_target: HashSet<u32> = source_named
@@ -568,13 +524,12 @@ pub fn run<W: Write + Seek>(
 					Some(hist) => {
 						let data = frame.data()?;
 						let zigzag = pb::get_varint(&data, 1)?.unwrap_or(0) as u32;
-						let entity_index = ((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32);
+						let entity_index = codec::decoder::decode_zigzag32(zigzag);
 						hist.belongs_to_removed_class(entity_index, frame.index, &port.source_classes)?
 					}
 					None => true,
 				};
 				if should_drop {
-					port.report.animation_frames_removed += 1;
 					continue;
 				}
 				None

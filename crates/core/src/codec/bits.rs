@@ -17,6 +17,28 @@ pub struct Bits {
 }
 
 impl Bits {
+	pub fn bit(value: bool) -> Self {
+		let mut buf = [0u8; INLINE_BYTES];
+		buf[0] = u8::from(value);
+		Self {
+			bit_len: 1,
+			storage: Storage::Inline(buf),
+		}
+	}
+
+	pub fn byte(value: u8) -> Self {
+		let mut buf = [0u8; INLINE_BYTES];
+		buf[0] = value;
+		Self {
+			bit_len: 8,
+			storage: Storage::Inline(buf),
+		}
+	}
+
+	pub fn zigzag(value: i32) -> Self {
+		Self::varint(u64::from(crate::codec::decoder::encode_zigzag32(value)))
+	}
+
 	pub fn varint(mut value: u64) -> Self {
 		let mut buf = [0u8; INLINE_BYTES];
 		let mut len = 0;

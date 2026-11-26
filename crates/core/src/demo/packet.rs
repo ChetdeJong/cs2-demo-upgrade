@@ -5,6 +5,8 @@ pub mod msg {
 	// NET_Messages / SVC_Messages:
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
 	pub const NET_TICK: u32 = 4;
+	pub const NET_SPAWN_GROUP_LOAD: u32 = 8;
+	pub const NET_SPAWN_GROUP_MANIFEST_UPDATE: u32 = 9;
 	pub const SVC_SERVER_INFO: u32 = 40;
 	pub const SVC_CREATE_STRING_TABLE: u32 = 44;
 	pub const SVC_UPDATE_STRING_TABLE: u32 = 45;
@@ -17,13 +19,16 @@ pub mod field {
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/demo.proto
 	pub const FILE_HEADER_PATCH_VERSION: u32 = 2;
 	pub const FILE_HEADER_BUILD_NUM: u32 = 13;
+	pub const SPAWN_GROUPS_MSGS: u32 = 3;
 	pub const PACKET_DATA: u32 = 3;
 	pub const FULL_PACKET_STRING_TABLE: u32 = 1;
 	pub const FULL_PACKET_PACKET: u32 = 2;
 
-	// CNETMsg_Tick / CSVCMsg_ServerInfo / CSVCMsg_PacketEntities:
+	// CNETMsg_Tick / CNETMsg_SpawnGroup_Load / CSVCMsg_ServerInfo / CSVCMsg_PacketEntities:
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
 	pub const NET_TICK_TICK: u32 = 1;
+	pub const SPAWN_GROUP_LOAD_MANIFEST: u32 = 8;
+	pub const SPAWN_GROUP_MANIFEST_UPDATE_MANIFEST: u32 = 2;
 	pub const SERVER_INFO_PROTOCOL: u32 = 1;
 	pub const SERVER_INFO_MAX_CLASSES: u32 = 11;
 	pub const SERVER_INFO_GAME_SESSION_MANIFEST: u32 = 20;

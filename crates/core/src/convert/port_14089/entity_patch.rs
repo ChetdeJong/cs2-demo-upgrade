@@ -1,7 +1,7 @@
 use crate::codec::{Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema};
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::port_14089::weapon_anim::WeaponState;
-use crate::convert::schema_map::{FastMap, NamedSchema};
+use crate::convert::schema_map::{FastMap, NamedSchema, PAWN_CLASS_NAME};
 use crate::demo::packet::{self, msg};
 use crate::demo::{Demo, NetMessage, cmd, pb};
 use anyhow::{Context, Result, ensure};
@@ -47,7 +47,7 @@ pub struct NativeExtras<'a> {
 impl<'a> NativeExtras<'a> {
 	pub fn new(source_named: &NamedSchema, target_named: &'a NamedSchema) -> Result<Self> {
 		let source_pawn = source_named
-			.class_id("CCSPlayerPawn")
+			.class_id(PAWN_CLASS_NAME)
 			.context("source schema lacks CCSPlayerPawn")?;
 		// Only synthesize `m_bRagdollClientSide` when the source schema lacks it (pre-14069).
 		let copy_ragdoll_on_entities = source_named.find_path(source_pawn, &["m_bRagdollClientSide"]).is_none();

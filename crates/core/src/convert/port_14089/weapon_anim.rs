@@ -431,7 +431,8 @@ impl<'a> WeaponAnimTracker<'a> {
 				&& matches!(
 					field_ops::decode_value(self.source_schema, class_id, &fv.path, &fv.value)?,
 					Value::F32(t) if t > 0.0
-				) && let Some(&weapon) = self.pawn_active_weapon.get(&entry.index)
+				)
+				&& let Some(&weapon) = self.pawn_active_weapon.get(&entry.index)
 			{
 				inputs.entry(weapon).or_default().hand_switched = true;
 			}
@@ -445,7 +446,8 @@ impl<'a> WeaponAnimTracker<'a> {
 				);
 				let was_held = self.pawn_inspect_held.insert(entry.index, held).unwrap_or(false);
 				if held
-					&& !was_held && let Some(&weapon) = self.pawn_active_weapon.get(&entry.index)
+					&& !was_held
+					&& let Some(&weapon) = self.pawn_active_weapon.get(&entry.index)
 				{
 					inputs.entry(weapon).or_default().inspect_pressed = true;
 				}
@@ -530,7 +532,6 @@ impl<'a> WeaponAnimTracker<'a> {
 		source_classes: &EntityClasses,
 		mapper: &SchemaMapper<'_>,
 		has_pvs: bool,
-		states_written: &mut BTreeMap<u32, u64>,
 	) -> Result<()> {
 		let snapshot: Vec<(i32, Option<WeaponState>, u32)> = self
 			.machines
@@ -558,7 +559,6 @@ impl<'a> WeaponAnimTracker<'a> {
 			};
 
 			let state_code = state.as_u32();
-			*states_written.entry(state_code).or_default() += 1;
 			field_ops::merge_entity_fields(
 				converted,
 				entity_index,

@@ -299,12 +299,13 @@ impl NamedSchema {
 pub struct MappingStats {
 	pub fields_copied: u64,
 	pub fields_requantised: u64,
+	pub fields_dropped: u64,
 	pub resources_remapped: u64,
 }
 
 #[derive(Clone)]
 enum FieldPlan {
-	Drop(String),
+	Drop,
 	Copy(Path),
 	RemapResource(Path),
 	Requantise {
@@ -314,6 +315,8 @@ enum FieldPlan {
 		field_desc: String,
 	},
 }
+
+pub const PAWN_CLASS_NAME: &str = "CCSPlayerPawn";
 
 #[derive(Clone, Copy, Default)]
 pub struct SchemaRules {
@@ -327,7 +330,7 @@ pub struct SchemaRules {
 
 enum ResolvedLeaf {
 	SameEncoding,
-	ChangedEncoding(String, String),
+	ChangedEncoding,
 }
 
 // Translates entity classes and field lists from a source schema onto a target schema,
@@ -342,7 +345,6 @@ pub struct SchemaMapper<'a> {
 	class_id_table: Vec<Option<u32>>,
 	plan_cache: FastMap<(u32, Path), usize>,
 	plans: Vec<FieldPlan>,
-	drop_counts: Vec<u64>,
 	rename_cache: FastMap<u32, Vec<(Path, Path)>>,
 	qf_encoders: Vec<QfEncoder>,
 	qf_encoder_cache: HashMap<(u32, i32, u32, u32), usize>,
@@ -378,7 +380,6 @@ impl<'a> SchemaMapper<'a> {
 			class_id_table,
 			plan_cache: FastMap::default(),
 			plans: Vec::new(),
-			drop_counts: Vec::new(),
 			rename_cache: FastMap::default(),
 			qf_encoders: Vec::new(),
 			qf_encoder_cache: HashMap::new(),
@@ -399,16 +400,6 @@ impl<'a> SchemaMapper<'a> {
 		})
 	}
 
-	pub fn dropped_fields(&self) -> BTreeMap<String, u64> {
-		let mut out = BTreeMap::new();
-		for (plan, &count) in self.plans.iter().zip(&self.drop_counts) {
-			if let (FieldPlan::Drop(reason), true) = (plan, count > 0) {
-				*out.entry(reason.clone()).or_default() += count;
-			}
-		}
-		out
-	}
-
 	pub fn map_fields(&mut self, source_class: u32, fields: &[FieldValue]) -> Result<(u32, Vec<FieldValue>)> {
 		let target_class = self.map_class(source_class)?;
 		let mut mapped = Vec::with_capacity(fields.len());
@@ -416,7 +407,7 @@ impl<'a> SchemaMapper<'a> {
 		for field in fields {
 			let plan_idx = self.plan_for(source_class, &field.path)?;
 			match &self.plans[plan_idx] {
-				FieldPlan::Drop(_) => self.drop_counts[plan_idx] += 1,
+				FieldPlan::Drop => self.stats.fields_dropped += 1,
 				&FieldPlan::Copy(target_path) => {
 					self.stats.fields_copied += 1;
 					mapped.push(FieldValue {
@@ -640,26 +631,25 @@ impl<'a> SchemaMapper<'a> {
 		let plan = self.build_plan(source_class, path)?;
 		let idx = self.plans.len();
 		self.plans.push(plan);
-		self.drop_counts.push(0);
 		self.plan_cache.insert((source_class, *path), idx);
 		Ok(idx)
 	}
 
 	fn build_plan(&mut self, source_class: u32, path: &Path) -> Result<FieldPlan> {
 		let Some(name) = self.source_named.classes_by_id.get(&(source_class as i32)) else {
-			return Ok(FieldPlan::Drop(format!("class {source_class} unknown")));
+			return Ok(FieldPlan::Drop);
 		};
 		let (Some(source_ser), Some(&(target_class_i32, ref target_ser))) = (
 			self.source_named.class_serializer.get(&(source_class as i32)),
 			self.target_named.class_by_name.get(name),
 		) else {
-			return Ok(FieldPlan::Drop(format!("class {name} has no counterpart")));
+			return Ok(FieldPlan::Drop);
 		};
 
 		let mut target_indices = Vec::with_capacity(path.as_slice().len());
 		let resolved = match self.walk_path(source_ser, target_ser, path.as_slice(), &mut target_indices) {
 			Ok(leaf) => leaf,
-			Err(reason) => return Ok(FieldPlan::Drop(reason)),
+			Err(_) => return Ok(FieldPlan::Drop),
 		};
 
 		let target_path = Path::from_slice(&target_indices);
@@ -676,7 +666,7 @@ impl<'a> SchemaMapper<'a> {
 					Ok(FieldPlan::Copy(target_path))
 				}
 			}
-			ResolvedLeaf::ChangedEncoding(old_sig, new_sig) => {
+			ResolvedLeaf::ChangedEncoding => {
 				let source_decoder = self.source_schema.decoder(source_class, path)?;
 				let target_decoder = self.target_schema.decoder(target_class, &target_path)?;
 				let field_desc = self.source_named.describe_path(source_class, path);
@@ -695,9 +685,7 @@ impl<'a> SchemaMapper<'a> {
 						})
 					}
 					d if d == source_decoder => Ok(FieldPlan::Copy(target_path)),
-					_ => Ok(FieldPlan::Drop(format!(
-						"{field_desc}: no conversion {old_sig} -> {new_sig}"
-					))),
+					_ => Ok(FieldPlan::Drop),
 				}
 			}
 		}
@@ -762,7 +750,7 @@ impl<'a> SchemaMapper<'a> {
 			if a.encoding_signature == b.encoding_signature {
 				ResolvedLeaf::SameEncoding
 			} else {
-				ResolvedLeaf::ChangedEncoding(a.encoding_signature.clone(), b.encoding_signature.clone())
+				ResolvedLeaf::ChangedEncoding
 			}
 		};
 		fn nested(f: &NamedField) -> Result<&str, String> {
@@ -837,10 +825,7 @@ impl<'a> SchemaMapper<'a> {
 				return Ok(if old_field.encoding_signature == target_field.encoding_signature {
 					ResolvedLeaf::SameEncoding
 				} else {
-					ResolvedLeaf::ChangedEncoding(
-						old_field.encoding_signature.clone(),
-						target_field.encoding_signature.clone(),
-					)
+					ResolvedLeaf::ChangedEncoding
 				});
 			}
 			target_ser = target_field

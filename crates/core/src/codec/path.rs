@@ -1,7 +1,7 @@
 // Field-path Huffman table and decode ops follow LaihoE/demoparser (MIT, derived from dotabuff/manta):
 // https://github.com/LaihoE/demoparser/blob/8035c3d9c61e00fb6634f76541e535f64f0f4d3f/src/parser/src/second_pass/path_ops.rs
 
-use crate::codec::decoder::read_zigzag32;
+use crate::codec::decoder::{encode_zigzag32, read_zigzag32};
 use crate::demo::bits::{BitReader, BitWriter};
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::OnceLock;
@@ -306,7 +306,7 @@ fn write_op(writer: &mut BitWriter, op: Op) {
 }
 
 fn write_zigzag32(writer: &mut BitWriter, value: i32) {
-	writer.write_varint32(((value << 1) ^ (value >> 31)) as u32);
+	writer.write_varint32(encode_zigzag32(value));
 }
 
 fn checked_delta(target: i32, current: i32, offset: i32) -> Result<i32> {

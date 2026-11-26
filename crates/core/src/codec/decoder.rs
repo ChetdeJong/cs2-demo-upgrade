@@ -76,9 +76,16 @@ pub(crate) fn read_varint32(reader: &mut BitReader<'_>) -> Result<u32> {
 	Ok(out)
 }
 
+pub(crate) fn encode_zigzag32(value: i32) -> u32 {
+	((value << 1) ^ (value >> 31)) as u32
+}
+
+pub(crate) fn decode_zigzag32(raw: u32) -> i32 {
+	((raw >> 1) as i32) ^ -((raw & 1) as i32)
+}
+
 pub(crate) fn read_zigzag32(reader: &mut BitReader<'_>) -> Result<i32> {
-	let raw = read_varint32(reader)?;
-	Ok(((raw >> 1) as i32) ^ -((raw & 1) as i32))
+	Ok(decode_zigzag32(read_varint32(reader)?))
 }
 
 fn read_varint64(reader: &mut BitReader<'_>) -> Result<u64> {

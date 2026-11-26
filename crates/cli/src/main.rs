@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, ValueEnum};
-use cs2_demo_upgrade_core::convert::Progress;
+use clap::{Parser, Subcommand, ValueEnum};
 use cs2_demo_upgrade_core::convert::port_14089::{self, AnimationFrames};
 use cs2_demo_upgrade_core::convert::port_14130;
+use cs2_demo_upgrade_core::convert::port_14155;
+use cs2_demo_upgrade_core::convert::{Progress, Verify};
 use cs2_demo_upgrade_core::demo::{self, Demo, verify};
 use memmap2::Mmap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Cursor};
+use std::io::{BufWriter, Cursor, Seek, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,7 +20,7 @@ const VERSION: &str = concat!(
 	"There is NO WARRANTY, to the extent permitted by law."
 );
 
-const SUPPORTED_PATCHES: RangeInclusive<i32> = port_14089::SOURCE_FIRST..=port_14130::SOURCE_LAST;
+const SUPPORTED_PATCHES: RangeInclusive<i32> = port_14089::SOURCE_FIRST..=port_14155::SOURCE_LAST;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Target {
@@ -27,6 +28,8 @@ enum Target {
 	V14089,
 	#[value(name = "14130")]
 	V14130,
+	#[value(name = "14155")]
+	V14155,
 }
 
 impl Target {
@@ -34,6 +37,7 @@ impl Target {
 		match self {
 			Self::V14089 => "14089",
 			Self::V14130 => "14130",
+			Self::V14155 => "14155",
 		}
 	}
 
@@ -41,6 +45,68 @@ impl Target {
 		match self {
 			Self::V14089 => port_14089::TARGET_PATCH,
 			Self::V14130 => port_14130::TARGET_PATCH,
+			Self::V14155 => port_14155::TARGET_PATCH,
+		}
+	}
+
+	/// Last source patch this target's own port step accepts.
+	fn source_last(self) -> i32 {
+		match self {
+			Self::V14089 => port_14089::SOURCE_LAST,
+			Self::V14130 => port_14130::SOURCE_LAST,
+			Self::V14155 => port_14155::SOURCE_LAST,
+		}
+	}
+
+	/// Port steps from `patch_from` up to and including `self`, in order.
+	fn chain(self, patch_from: i32) -> Vec<Self> {
+		[Self::V14089, Self::V14130, Self::V14155]
+			.into_iter()
+			.filter(|step| patch_from <= step.source_last() && step.patch() <= self.patch())
+			.collect()
+	}
+
+	/// Runs this target's port step, appending its stats to `outcome`.
+	fn run<W: Write + Seek>(
+		self,
+		src: &Demo<'_>,
+		out: W,
+		final_target: Self,
+		verify: Verify,
+		outcome: &mut PortOutcome,
+		on_progress: &mut dyn FnMut(Progress),
+	) -> Result<W> {
+		let (out, bytes_out, (lines, warnings)) = match self {
+			Self::V14089 => {
+				// 14155 cannot play back the native animation frames 14089/14130 keep.
+				let frames = if final_target == Self::V14155 {
+					AnimationFrames::Dropped
+				} else {
+					AnimationFrames::Kept
+				};
+				let (out, report) = port_14089::run(src, out, frames, verify, on_progress)?;
+				(out, report.bytes_out, format_14089_stats(&report))
+			}
+			Self::V14130 => {
+				let (out, report) = port_14130::run(src, out, on_progress)?;
+				(out, report.bytes_out, (vec![format_14130_stats(&report)], Vec::new()))
+			}
+			Self::V14155 => {
+				let (out, report) = port_14155::run(src, out, verify, on_progress)?;
+				(out, report.bytes_out, format_14155_stats(&report))
+			}
+		};
+		outcome.bytes_out = bytes_out;
+		outcome.verbose_lines.extend(lines);
+		outcome.warnings.extend(warnings);
+		Ok(out)
+	}
+
+	fn check_output(self, src: &Demo<'_>, out: &Demo<'_>) -> Result<()> {
+		match self {
+			Self::V14089 => port_14089::check_output(src, out),
+			Self::V14130 => port_14130::check_output(src, out),
+			Self::V14155 => port_14155::check_output(src, out),
 		}
 	}
 
@@ -48,13 +114,22 @@ impl Target {
 		match self {
 			Self::V14089 => port_14089::SOURCE_FIRST..=port_14089::SOURCE_LAST,
 			Self::V14130 => port_14089::SOURCE_FIRST..=port_14130::SOURCE_LAST,
+			Self::V14155 => port_14089::SOURCE_FIRST..=port_14155::SOURCE_LAST,
 		}
 	}
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "cs2-demo-upgrade", version = VERSION, about = "Upgrade older CS2 demos to 1.41.5.5")]
+#[command(
+	name = "cs2-demo-upgrade",
+	version = VERSION,
+	about = "Upgrade older CS2 demos to 1.41.5.5",
+	args_conflicts_with_subcommands = true
+)]
 struct Cli {
+	#[command(subcommand)]
+	command: Option<Command>,
+
 	#[arg(value_name = "DEMO")]
 	demo: Option<PathBuf>,
 
@@ -65,19 +140,30 @@ struct Cli {
 	#[arg(long, value_enum)]
 	target: Option<Target>,
 
-	#[arg(long, value_name = "DEMO")]
-	verify: Option<PathBuf>,
+	/// check output during and after conversion (slower)
+	#[arg(long)]
+	verify: bool,
 
 	#[arg(short = 'v', long)]
 	verbose: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+	/// Structurally check an existing demo without converting it
+	Verify {
+		#[arg(value_name = "DEMO")]
+		demo: PathBuf,
+	},
+}
+
+#[derive(Default)]
 struct PortOutcome {
 	bytes_out: u64,
 	verbose_lines: Vec<String>,
 	warnings: Vec<String>,
-	// Intermediate 14089 buffer retained for post-write check when chaining pre-14089 -> 14089 -> 14130.
-	intermediate_14089: Option<Vec<u8>>,
+	/// Intermediate step outputs, kept only with `--verify` for post-write checks.
+	intermediates: Vec<Vec<u8>>,
 }
 
 fn map_file(path: &Path) -> Result<Mmap> {
@@ -131,24 +217,15 @@ fn run_verify(path: &Path) -> Result<()> {
 }
 
 fn format_14089_stats(report: &port_14089::Report) -> (Vec<String>, Vec<String>) {
-	let removed_entities: u64 = report.entities_removed.values().sum();
-	let dropped_fields: u64 = report.fields_dropped.values().sum();
-	let states_written: u64 = report.states_written.values().sum();
-	let verbose_lines = vec![
-		format!(
-			"port14089: frames {}, fields copied {}, requantised {}, dropped {}, models remapped {}, manifest +{}",
-			report.frames,
-			report.fields_copied,
-			report.fields_requantised,
-			dropped_fields,
-			report.models_remapped,
-			report.manifest_added
-		),
-		format!(
-			"port14089: removed {} entities, {} baselines, {} animation frames; weapon states written: {}",
-			removed_entities, report.baselines_removed, report.animation_frames_removed, states_written
-		),
-	];
+	let verbose_lines = vec![format!(
+		"port14089: frames {}, entities removed {}, fields copied {}, requantised {}, dropped {}, models remapped {}",
+		report.frames,
+		report.entities_removed,
+		report.fields_copied,
+		report.fields_requantised,
+		report.fields_dropped,
+		report.models_remapped,
+	)];
 	let mut warnings = Vec::new();
 	if report.unknown_pawn_models > 0 {
 		warnings.push(format!(
@@ -166,90 +243,99 @@ fn format_14130_stats(report: &port_14130::Report) -> String {
 	)
 }
 
-fn run_port_14089(
-	demo: &Demo<'_>,
-	writer: BufWriter<File>,
-	on_progress: &mut dyn FnMut(Progress),
-) -> Result<PortOutcome> {
-	let (writer, report) = port_14089::run(demo, writer, AnimationFrames::Kept, on_progress)?;
-	drop(writer);
-	let (verbose_lines, warnings) = format_14089_stats(&report);
-	Ok(PortOutcome {
-		bytes_out: report.bytes_out,
-		verbose_lines,
-		warnings,
-		intermediate_14089: None,
-	})
-}
-
-fn run_port_14130(
-	demo: &Demo<'_>,
-	patch_from: i32,
-	writer: BufWriter<File>,
-	on_progress: &mut dyn FnMut(Progress),
-) -> Result<PortOutcome> {
-	if patch_from < port_14130::SOURCE_FIRST {
-		let (mid_cursor, report_14089) =
-			port_14089::run(demo, Cursor::new(Vec::new()), AnimationFrames::Kept, on_progress)?;
-		let mid_bytes = mid_cursor.into_inner();
-		let mid_demo = Demo::parse(&mid_bytes).context("parse intermediate 14089 demo")?;
-		let (writer, report_14130) = port_14130::run(&mid_demo, writer, on_progress)?;
-		drop(writer);
-
-		let (mut verbose_lines, warnings) = format_14089_stats(&report_14089);
-		verbose_lines.push(format_14130_stats(&report_14130));
-		Ok(PortOutcome {
-			bytes_out: report_14130.bytes_out,
-			verbose_lines,
-			warnings,
-			intermediate_14089: Some(mid_bytes),
-		})
-	} else {
-		let (writer, report) = port_14130::run(demo, writer, on_progress)?;
-		drop(writer);
-		Ok(PortOutcome {
-			bytes_out: report.bytes_out,
-			verbose_lines: vec![format_14130_stats(&report)],
-			warnings: Vec::new(),
-			intermediate_14089: None,
-		})
+fn format_14155_stats(report: &port_14155::Report) -> (Vec<String>, Vec<String>) {
+	let verbose_lines = vec![format!(
+		"port14155: frames {}, entities removed {}, fields copied {}, requantised {}, dropped {}, resources remapped {}",
+		report.frames,
+		report.entities_removed,
+		report.fields_copied,
+		report.fields_requantised,
+		report.fields_dropped,
+		report.resources_remapped,
+	)];
+	let mut warnings = Vec::new();
+	if report.unknown_pawn_models > 0 {
+		warnings.push(format!(
+			"{} pawn entries had unknown models",
+			report.unknown_pawn_models
+		));
 	}
+	if report.hit_bones_unmapped > 0 {
+		warnings.push(format!(
+			"{} hit-bone writes were outside the 14155 bone map",
+			report.hit_bones_unmapped
+		));
+	}
+	(verbose_lines, warnings)
 }
 
 fn run_port(
 	target: Target,
 	demo: &Demo<'_>,
 	patch_from: i32,
+	verify: Verify,
 	writer: BufWriter<File>,
 	on_progress: &mut dyn FnMut(Progress),
 ) -> Result<PortOutcome> {
-	match target {
-		Target::V14089 => run_port_14089(demo, writer, on_progress),
-		Target::V14130 => run_port_14130(demo, patch_from, writer, on_progress),
+	let chain = target.chain(patch_from);
+	let (&last, steps) = chain.split_last().context("no port steps for demo")?;
+	let mut outcome = PortOutcome::default();
+	let mut intermediates: Vec<Vec<u8>> = Vec::new();
+	for &step in steps {
+		let bytes = {
+			let parsed;
+			let src = match intermediates.last() {
+				Some(bytes) => {
+					parsed = Demo::parse(bytes).context("parse intermediate demo")?;
+					&parsed
+				}
+				None => demo,
+			};
+			step.run(src, Cursor::new(Vec::new()), target, verify, &mut outcome, on_progress)?
+				.into_inner()
+		};
+		if verify == Verify::Off {
+			intermediates.clear();
+		}
+		intermediates.push(bytes);
 	}
+
+	let parsed;
+	let src = match intermediates.last() {
+		Some(bytes) => {
+			parsed = Demo::parse(bytes).context("parse intermediate demo")?;
+			&parsed
+		}
+		None => demo,
+	};
+	drop(last.run(src, writer, target, verify, &mut outcome, on_progress)?);
+	if verify == Verify::On {
+		outcome.intermediates = intermediates;
+	}
+	Ok(outcome)
 }
 
-fn check_port_output(target: Target, src: &Demo<'_>, outcome: &PortOutcome, written: &Demo<'_>) -> Result<()> {
-	match target {
-		Target::V14089 => port_14089::check_output(src, written),
-		Target::V14130 => match &outcome.intermediate_14089 {
-			Some(mid_bytes) => {
-				let mid = Demo::parse(mid_bytes).context("parse intermediate 14089 demo")?;
-				port_14089::check_output(src, &mid)?;
-				port_14130::check_output(&mid, written)
-			}
-			None => port_14130::check_output(src, written),
-		},
+/// Checks each chained step against its own input and output.
+fn check_port_output(chain: &[Target], src: &Demo<'_>, intermediates: &[Vec<u8>], written: &Demo<'_>) -> Result<()> {
+	let parsed = intermediates
+		.iter()
+		.map(|bytes| Demo::parse(bytes).context("parse intermediate demo"))
+		.collect::<Result<Vec<_>>>()?;
+	let inputs = std::iter::once(src).chain(&parsed);
+	let outputs = parsed.iter().chain(std::iter::once(written));
+	for ((step, input), output) in chain.iter().zip(inputs).zip(outputs) {
+		step.check_output(input, output)?;
 	}
+	Ok(())
 }
 
 fn run_upgrade(
-	input: &Path,
 	input_bytes: u64,
 	demo: &Demo<'_>,
 	patch_from: i32,
 	out_path: &Path,
 	target: Target,
+	verify: Verify,
 	verbose: bool,
 ) -> Result<()> {
 	let total_start = Instant::now();
@@ -263,23 +349,25 @@ fn run_upgrade(
 		}
 	};
 
-	println!("{}", input.display());
-	let outcome = run_port(target, demo, patch_from, writer, &mut on_progress)?;
+	let outcome = run_port(target, demo, patch_from, verify, writer, &mut on_progress)?;
 	let convert_elapsed = total_start.elapsed();
 
-	// TODO: make verify disabled by default when all ports are done to save up time
-	let verify_start = Instant::now();
-	let written_map = map_file(out_path)?;
-	let written_demo = Demo::parse(&written_map).with_context(|| format!("parse {}", out_path.display()))?;
-	check_port_output(target, demo, &outcome, &written_demo)?;
-	let verify_report = verify::run(&written_demo);
-	if !verify_report.ok() {
-		bail!(
-			"output failed structural verification: {}",
-			verify_report.errors.join("; ")
-		);
-	}
-	let verify_elapsed = verify_start.elapsed();
+	let verify_elapsed = if verify == Verify::On {
+		let verify_start = Instant::now();
+		let written_map = map_file(out_path)?;
+		let written_demo = Demo::parse(&written_map).with_context(|| format!("parse {}", out_path.display()))?;
+		check_port_output(&target.chain(patch_from), demo, &outcome.intermediates, &written_demo)?;
+		let verify_report = verify::run(&written_demo);
+		if !verify_report.ok() {
+			bail!(
+				"output failed structural verification: {}",
+				verify_report.errors.join("; ")
+			);
+		}
+		Some(verify_start.elapsed())
+	} else {
+		None
+	};
 	let total_elapsed = total_start.elapsed();
 
 	println!("Converted: {}", out_path.display());
@@ -296,11 +384,14 @@ fn run_upgrade(
 		for line in &outcome.verbose_lines {
 			println!("{line}");
 		}
-		println!(
-			"timing: convert {:.2}s, verify {:.2}s",
-			convert_elapsed.as_secs_f64(),
-			verify_elapsed.as_secs_f64()
-		);
+		match verify_elapsed {
+			Some(elapsed) => println!(
+				"timing: convert {:.2}s, verify {:.2}s",
+				convert_elapsed.as_secs_f64(),
+				elapsed.as_secs_f64()
+			),
+			None => println!("timing: convert {:.2}s", convert_elapsed.as_secs_f64()),
+		}
 	}
 	for warning in &outcome.warnings {
 		println!("warning: {warning}");
@@ -311,15 +402,15 @@ fn run_upgrade(
 fn main() -> Result<()> {
 	let cli = Cli::parse();
 
-	if let Some(verify_path) = cli.verify {
-		return run_verify(&verify_path);
+	if let Some(Command::Verify { demo }) = cli.command {
+		return run_verify(&demo);
 	}
 
 	let Some(demo_path) = cli.demo else {
-		bail!("no demo specified; pass <DEMO> --target 14089|14130 or --verify <DEMO>");
+		bail!("no demo specified; pass <DEMO> --target 14089|14130|14155 or `verify <DEMO>`");
 	};
 	let Some(target) = cli.target else {
-		bail!("--target 14089|14130 is currently required during phased build");
+		bail!("--target 14089|14130|14155 is currently required during phased build");
 	};
 
 	let map = map_file(&demo_path)?;
@@ -347,13 +438,14 @@ fn main() -> Result<()> {
 		.unwrap_or_else(|| default_output_path(&demo_path, target.suffix())); // TODO: change to upgraded later
 	ensure_distinct_output(&demo_path, &out_path)?;
 
+	println!("{}", demo_path.display());
 	run_upgrade(
-		&demo_path,
 		map.len() as u64,
 		&demo,
 		patch_from,
 		&out_path,
 		target,
+		if cli.verify { Verify::On } else { Verify::Off },
 		cli.verbose,
 	)
 }

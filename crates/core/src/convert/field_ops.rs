@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "pack-assets"), allow(dead_code))]
+
 use crate::codec::{self, Bits, Command, Decoded, EntityClasses, Entry, FieldValue, Path, Schema, Value};
 use crate::demo::packet::field;
 use crate::demo::pb;
@@ -13,7 +15,7 @@ pub fn decode_packet_entities(schema: &Schema, classes: &mut EntityClasses, payl
 	codec::decode_entity_data(schema, classes, data, updated_entries, has_pvs)
 }
 
-pub fn read_varint(bits: &Bits, max_bytes: usize) -> u64 {
+pub(crate) fn read_varint(bits: &Bits, max_bytes: usize) -> u64 {
 	let mut out = 0u64;
 	for (idx, &byte) in bits.bytes().iter().enumerate().take(max_bytes) {
 		out |= u64::from(byte & 0x7f) << (7 * idx);
@@ -24,11 +26,25 @@ pub fn read_varint(bits: &Bits, max_bytes: usize) -> u64 {
 	out
 }
 
-pub fn read_resource_id(bits: &Bits) -> u64 {
+pub(crate) fn read_resource_id(bits: &Bits) -> u64 {
 	read_varint(bits, 10)
 }
 
-pub fn read_entity_handle_index(bits: &Bits) -> Option<i32> {
+pub(crate) fn read_zigzag32(bits: &Bits) -> Result<i32> {
+	crate::codec::decoder::read_zigzag32(&mut bits.reader())
+}
+
+pub(crate) fn check_fixed(schema: &Schema, class_id: u32, path: &Path, bits: &Bits, expected: Value) -> Result<()> {
+	let got = decode_value(schema, class_id, path, bits)?;
+	anyhow::ensure!(
+		got == expected,
+		"{} {path:?}: fixed value decodes as {got:?}, not {expected:?}",
+		schema.class_name(class_id)
+	);
+	Ok(())
+}
+
+pub(crate) fn read_entity_handle_index(bits: &Bits) -> Option<i32> {
 	let raw = read_varint(bits, 5);
 	(raw != INVALID_ENTITY_HANDLE).then_some((raw as u32 & ENTITY_INDEX_MASK) as i32)
 }
@@ -37,7 +53,7 @@ pub fn decode_value(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) ->
 	schema.decoder(class_id, path)?.decode(&mut bits.reader(), &schema.qf)
 }
 
-pub fn decode_f32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<f32> {
+pub(crate) fn decode_f32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<f32> {
 	match decode_value(schema, class_id, path, bits)? {
 		Value::F32(v) => Ok(v),
 		other => bail!("expected f32 at {path:?}, got {other:?}"),
@@ -54,7 +70,7 @@ pub fn decode_u32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> R
 	}
 }
 
-pub fn decode_u64(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u64> {
+pub(crate) fn decode_u64(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u64> {
 	match decode_value(schema, class_id, path, bits)? {
 		Value::U64(v) => Ok(v),
 		Value::U32(v) => Ok(u64::from(v)),
@@ -64,7 +80,7 @@ pub fn decode_u64(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> R
 }
 
 // Maintains a path-sorted entity field list for O(log n) updates and body-group array writes.
-pub struct FieldEditor<'a>(&'a mut Vec<FieldValue>);
+pub(crate) struct FieldEditor<'a>(&'a mut Vec<FieldValue>);
 
 impl<'a> FieldEditor<'a> {
 	pub fn new(fields: &'a mut Vec<FieldValue>) -> Self {
@@ -112,7 +128,7 @@ impl<'a> FieldEditor<'a> {
 }
 
 // Merges synthesized fields into an entity's packet entry, creating or upgrading an Update entry if needed.
-pub fn merge_entity_fields(
+pub(crate) fn merge_entity_fields(
 	entries: &mut Vec<Entry>,
 	entity_index: i32,
 	has_pvs: bool,
