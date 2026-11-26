@@ -18,22 +18,22 @@ const LEGACY_USERID_PREFIX: u64 = 0xFF00;
 // CSVCMsg_CreateStringTable / CSVCMsg_UpdateStringTable protobuf field tags:
 // https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
 mod create_tag {
-	pub const NAME: u32 = 1;
-	pub const NUM_ENTRIES: u32 = 2;
-	pub const USER_DATA_FIXED_SIZE: u32 = 3;
-	pub const USER_DATA_SIZE: u32 = 4;
-	pub const USER_DATA_SIZE_BITS: u32 = 5;
-	pub const FLAGS: u32 = 6;
-	pub const STRING_DATA: u32 = 7;
-	pub const UNCOMPRESSED_SIZE: u32 = 8;
-	pub const DATA_COMPRESSED: u32 = 9;
-	pub const USING_VARINT_BITCOUNTS: u32 = 10;
+	pub(super) const NAME: u32 = 1;
+	pub(super) const NUM_ENTRIES: u32 = 2;
+	pub(super) const USER_DATA_FIXED_SIZE: u32 = 3;
+	pub(super) const USER_DATA_SIZE: u32 = 4;
+	pub(super) const USER_DATA_SIZE_BITS: u32 = 5;
+	pub(super) const FLAGS: u32 = 6;
+	pub(super) const STRING_DATA: u32 = 7;
+	pub(super) const UNCOMPRESSED_SIZE: u32 = 8;
+	pub(super) const DATA_COMPRESSED: u32 = 9;
+	pub(super) const USING_VARINT_BITCOUNTS: u32 = 10;
 }
 
 mod update_tag {
-	pub const TABLE_ID: u32 = 1;
-	pub const NUM_CHANGED_ENTRIES: u32 = 2;
-	pub const STRING_DATA: u32 = 3;
+	pub(super) const TABLE_ID: u32 = 1;
+	pub(super) const NUM_CHANGED_ENTRIES: u32 = 2;
+	pub(super) const STRING_DATA: u32 = 3;
 }
 
 fn read_i32(bytes: &[u8], tag: u32) -> Result<i32> {
@@ -498,7 +498,7 @@ impl SnapshotItem {
 }
 
 impl StringTableSnapshot {
-	pub fn decode(bytes: &[u8]) -> Result<Self> {
+	pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
 		let mut snap = Self::default();
 		for field in pb::fields(bytes) {
 			let field = field?;
@@ -521,7 +521,7 @@ impl StringTableSnapshot {
 		Ok(snap)
 	}
 
-	pub fn encode(&self) -> Vec<u8> {
+	pub(crate) fn encode(&self) -> Vec<u8> {
 		let mut out = Vec::new();
 		let mut item_buf = Vec::new();
 		for table in &self.tables {
@@ -655,7 +655,7 @@ pub(crate) struct SeekTable {
 }
 
 impl SeekTable {
-	pub fn from_snapshot(tick: i32, snapshot: &StringTableSnapshot) -> Option<Self> {
+	pub(crate) fn from_snapshot(tick: i32, snapshot: &StringTableSnapshot) -> Option<Self> {
 		let table = snapshot
 			.tables
 			.iter()
@@ -668,7 +668,7 @@ impl SeekTable {
 		Some(Self { tick, keys })
 	}
 
-	pub fn apply_update(&mut self, data: &[u8], count: i32, format: &TableFormat) -> Result<()> {
+	pub(crate) fn apply_update(&mut self, data: &[u8], count: i32, format: &TableFormat) -> Result<()> {
 		for entry in stringtable::decode(data, count, format)?.entries {
 			let key = entry.key.map(|k| String::from_utf8_lossy(&k.full).into_owned());
 			match (self.keys.get(entry.index as usize), key) {

@@ -17,7 +17,7 @@ const FIRE_BULLETS_SOUND_TYPE_TAG: u32 = 10;
 const OLD_SILENCED_SOUND_TYPE: u64 = 10;
 const NEW_SILENCED_SOUND_TYPE: u64 = 9;
 
-pub fn patch_silenced_shot(message: &NetMessage) -> Result<Option<Vec<u8>>> {
+pub(super) fn patch_silenced_shot(message: &NetMessage) -> Result<Option<Vec<u8>>> {
 	if message.msg_type == GE_FIRE_BULLETS
 		&& pb::get_varint(&message.payload, FIRE_BULLETS_SOUND_TYPE_TAG)? == Some(OLD_SILENCED_SOUND_TYPE)
 	{
@@ -38,14 +38,14 @@ struct ClassFixupPaths {
 
 // Applies small 14089-native field invariants: weapon body-group choices (incl. Dual Berettas),
 // weapon baseline HOLSTERED default, pawn `m_hDefaultController`, and pre-14069 `m_bRagdollClientSide`.
-pub struct NativeExtras<'a> {
+pub(super) struct NativeExtras<'a> {
 	target_named: &'a NamedSchema,
 	copy_ragdoll_on_entities: bool,
 	cache: BTreeMap<u32, ClassFixupPaths>,
 }
 
 impl<'a> NativeExtras<'a> {
-	pub fn new(source_named: &NamedSchema, target_named: &'a NamedSchema) -> Result<Self> {
+	pub(super) fn new(source_named: &NamedSchema, target_named: &'a NamedSchema) -> Result<Self> {
 		let source_pawn = source_named
 			.class_id(PAWN_CLASS_NAME)
 			.context("source schema lacks CCSPlayerPawn")?;
@@ -85,12 +85,12 @@ impl<'a> NativeExtras<'a> {
 		})
 	}
 
-	pub fn apply_to_entity(&mut self, target_class: u32, fields: &mut Vec<FieldValue>) {
+	pub(super) fn apply_to_entity(&mut self, target_class: u32, fields: &mut Vec<FieldValue>) {
 		let paths = self.paths_for(target_class);
 		self.apply_common(paths, fields, self.copy_ragdoll_on_entities);
 	}
 
-	pub fn apply_to_baseline(&mut self, target_class: u32, fields: &mut Vec<FieldValue>) {
+	pub(super) fn apply_to_baseline(&mut self, target_class: u32, fields: &mut Vec<FieldValue>) {
 		let paths = self.paths_for(target_class);
 		self.apply_common(paths, fields, false);
 		// Native 14089 weapon baselines hold a non-zero state; state 0 draws never-equipped weapons in hand.
@@ -130,7 +130,7 @@ impl<'a> NativeExtras<'a> {
 
 // Tracks source entity creates from the main pass, with lazy forward lookahead only when
 // an animation frame arrives before an entity's first create.
-pub struct EntityCreateHistory<'a, 'd> {
+pub(super) struct EntityCreateHistory<'a, 'd> {
 	src: &'a Demo<'d>,
 	source_schema: &'a Schema,
 	removed_classes: &'a HashSet<u32>,
@@ -141,7 +141,7 @@ pub struct EntityCreateHistory<'a, 'd> {
 }
 
 impl<'a, 'd> EntityCreateHistory<'a, 'd> {
-	pub fn new(src: &'a Demo<'d>, source_schema: &'a Schema, removed_classes: &'a HashSet<u32>) -> Self {
+	pub(super) fn new(src: &'a Demo<'d>, source_schema: &'a Schema, removed_classes: &'a HashSet<u32>) -> Self {
 		Self {
 			src,
 			source_schema,
@@ -153,7 +153,7 @@ impl<'a, 'd> EntityCreateHistory<'a, 'd> {
 		}
 	}
 
-	pub fn record_creates(&mut self, frame_idx: usize, entries: &[Entry]) {
+	pub(super) fn record_creates(&mut self, frame_idx: usize, entries: &[Entry]) {
 		// Frames already covered by an earlier lookahead were recorded during that scan.
 		if frame_idx < self.lookahead_next_frame {
 			return;
@@ -199,7 +199,7 @@ impl<'a, 'd> EntityCreateHistory<'a, 'd> {
 		Ok(false)
 	}
 
-	pub fn belongs_to_removed_class(
+	pub(super) fn belongs_to_removed_class(
 		&mut self,
 		entity_index: i32,
 		frame_idx: usize,
@@ -226,7 +226,7 @@ impl<'a, 'd> EntityCreateHistory<'a, 'd> {
 }
 
 // Verifies ported entity entries contain no removed classes and no unmapped plain weapon models.
-pub struct OutputVerifier<'a> {
+pub(super) struct OutputVerifier<'a> {
 	target_schema: &'a Schema,
 	target_named: &'a NamedSchema,
 	removed_class_names: &'static [&'static str],
@@ -235,7 +235,7 @@ pub struct OutputVerifier<'a> {
 }
 
 impl<'a> OutputVerifier<'a> {
-	pub fn new(
+	pub(super) fn new(
 		target_schema: &'a Schema,
 		target_named: &'a NamedSchema,
 		removed_class_names: &'static [&'static str],
@@ -250,7 +250,7 @@ impl<'a> OutputVerifier<'a> {
 		}
 	}
 
-	pub fn verify_entries(&mut self, entries: &[Entry], live_classes: &EntityClasses) -> Result<()> {
+	pub(super) fn verify_entries(&mut self, entries: &[Entry], live_classes: &EntityClasses) -> Result<()> {
 		for entry in entries {
 			let (class_id, fields) = match &entry.command {
 				Command::Create { class_id, fields, .. } => (*class_id, fields),

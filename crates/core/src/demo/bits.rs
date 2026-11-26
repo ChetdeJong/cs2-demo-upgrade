@@ -223,12 +223,12 @@ impl BitWriter {
 		}
 
 		self.buf.reserve(bytes.len() + 8);
-		let mut chunks = bytes.chunks_exact(8);
-		for chunk in &mut chunks {
+		let (chunks, tail) = bytes.as_chunks::<8>();
+		for chunk in chunks {
 			self.write_bits(u32::from_le_bytes(chunk[..4].try_into().unwrap()), 32);
 			self.write_bits(u32::from_le_bytes(chunk[4..].try_into().unwrap()), 32);
 		}
-		for &b in chunks.remainder() {
+		for &b in tail {
 			self.write_bits(u32::from(b), 8);
 		}
 	}

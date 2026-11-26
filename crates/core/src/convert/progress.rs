@@ -1,4 +1,4 @@
-pub const PROGRESS_INTERVAL: usize = 512;
+const PROGRESS_INTERVAL: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {

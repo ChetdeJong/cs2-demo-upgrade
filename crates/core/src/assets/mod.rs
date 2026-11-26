@@ -11,34 +11,34 @@ const TARGET_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155
 const REMAP_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_remap.bin"));
 const MESH_GROUPS_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_mesh_groups.bin"));
 
-pub struct Reference14089 {
-	pub patch_version: u32,
-	pub build_num: u32,
-	pub max_classes: u32,
-	pub send_tables: Vec<u8>,
-	pub class_info: Vec<u8>,
+pub(crate) struct Reference14089 {
+	pub(crate) patch_version: u32,
+	pub(crate) build_num: u32,
+	pub(crate) max_classes: u32,
+	pub(crate) send_tables: Vec<u8>,
+	pub(crate) class_info: Vec<u8>,
 }
 
-pub struct PackedTable {
-	pub format: TableFormat,
-	pub data_compressed: bool,
-	pub entries: Vec<(String, Vec<u8>)>,
+pub(crate) struct PackedTable {
+	pub(crate) format: TableFormat,
+	pub(crate) data_compressed: bool,
+	pub(crate) entries: Vec<(String, Vec<u8>)>,
 }
 
-pub struct Target14155 {
-	pub patch_version: u32,
-	pub build_num: u32,
-	pub max_classes: u32,
-	pub send_tables: Vec<u8>,
-	pub class_info: Vec<u8>,
-	pub anim_task_types: PackedTable,
-	pub baseline_defaults: Vec<(String, Vec<FieldValue>)>,
+pub(crate) struct Target14155 {
+	pub(crate) patch_version: u32,
+	pub(crate) build_num: u32,
+	pub(crate) max_classes: u32,
+	pub(crate) send_tables: Vec<u8>,
+	pub(crate) class_info: Vec<u8>,
+	pub(crate) anim_task_types: PackedTable,
+	pub(crate) baseline_defaults: Vec<(String, Vec<FieldValue>)>,
 }
 
-pub struct Remap14155 {
-	pub id_map: BTreeMap<u64, u64>,
-	pub path_map: BTreeMap<u64, String>,
-	pub known_ids: HashSet<u64>,
+pub(crate) struct Remap14155 {
+	pub(crate) id_map: BTreeMap<u64, u64>,
+	pub(crate) path_map: BTreeMap<u64, String>,
+	pub(crate) known_ids: HashSet<u64>,
 }
 
 struct Cursor<'a> {
@@ -166,7 +166,7 @@ fn decompress(blob: &[u8], label: &str) -> Result<Vec<u8>> {
 		.with_context(|| format!("decompress embedded asset {label}"))
 }
 
-pub fn reference_14089() -> Result<Reference14089> {
+pub(crate) fn reference_14089() -> Result<Reference14089> {
 	let raw = decompress(REF_14089_BLOB, "14089_reference")?;
 	let mut cur = Cursor::new(&raw);
 	let patch_version = cur.read_u32()?;
@@ -196,11 +196,11 @@ fn load_string_list(blob: &[u8], label: &str) -> Result<Vec<String>> {
 	Ok(out)
 }
 
-pub fn manifest_14089() -> Result<Vec<String>> {
+pub(crate) fn manifest_14089() -> Result<Vec<String>> {
 	load_string_list(MANIFEST_14089_BLOB, "14089_manifest")
 }
 
-pub fn phase2_weapons_14089() -> Result<Vec<String>> {
+pub(crate) fn phase2_weapons_14089() -> Result<Vec<String>> {
 	load_string_list(PHASE2_WEAPONS_14089_BLOB, "14089_phase2_weapons")
 }
 
@@ -222,15 +222,15 @@ fn load_mesh_groups(blob: &[u8], label: &str) -> Result<Vec<(String, Vec<String>
 	Ok(out)
 }
 
-pub fn mesh_groups_14089() -> Result<Vec<(String, Vec<String>)>> {
+pub(crate) fn mesh_groups_14089() -> Result<Vec<(String, Vec<String>)>> {
 	load_mesh_groups(MESH_GROUPS_14089_BLOB, "14089_mesh_groups")
 }
 
-pub fn mesh_groups_14155() -> Result<Vec<(String, Vec<String>)>> {
+pub(crate) fn mesh_groups_14155() -> Result<Vec<(String, Vec<String>)>> {
 	load_mesh_groups(MESH_GROUPS_14155_BLOB, "14155_mesh_groups")
 }
 
-pub fn target_14155() -> Result<Target14155> {
+pub(crate) fn target_14155() -> Result<Target14155> {
 	let raw = decompress(TARGET_14155_BLOB, "14155_target")?;
 	let mut cur = Cursor::new(&raw);
 	let patch_version = cur.read_u32()?;
@@ -294,7 +294,7 @@ pub fn target_14155() -> Result<Target14155> {
 	})
 }
 
-pub fn remap_14155() -> Result<Remap14155> {
+pub(crate) fn remap_14155() -> Result<Remap14155> {
 	let raw = decompress(REMAP_14155_BLOB, "14155_remap")?;
 	let mut cur = Cursor::new(&raw);
 	let path_count = cur.read_u32()? as usize;

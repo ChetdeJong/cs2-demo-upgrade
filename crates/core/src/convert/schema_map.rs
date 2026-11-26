@@ -19,11 +19,10 @@ impl FxHasher {
 
 impl Hasher for FxHasher {
 	fn write(&mut self, bytes: &[u8]) {
-		let mut chunks = bytes.chunks_exact(8);
-		for chunk in &mut chunks {
-			self.mix(u64::from_le_bytes(chunk.try_into().unwrap()));
+		let (chunks, tail) = bytes.as_chunks::<8>();
+		for chunk in chunks {
+			self.mix(u64::from_le_bytes(*chunk));
 		}
-		let tail = chunks.remainder();
 		if !tail.is_empty() {
 			let mut padded = [0u8; 8];
 			padded[..tail.len()].copy_from_slice(tail);
@@ -448,7 +447,7 @@ impl<'a> SchemaMapper<'a> {
 			}
 		}
 
-		mapped.sort_by(|a, b| a.path.cmp(&b.path));
+		mapped.sort_by_key(|a| a.path);
 		ensure!(
 			mapped.windows(2).all(|pair| pair[0].path != pair[1].path),
 			"two source fields mapped to the same target path"

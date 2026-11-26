@@ -3,13 +3,13 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Manifest {
-	pub files: Vec<String>,
+struct Manifest {
+	files: Vec<String>,
 	pad: u32,
 	pad_bits: u32,
 }
 
-pub fn unwrap(stored: &[u8]) -> Result<(bool, Vec<u8>)> {
+fn unwrap(stored: &[u8]) -> Result<(bool, Vec<u8>)> {
 	let mut reader = BitReader::new(stored);
 	let compressed = reader.read_bit()?;
 	let len = reader.read_bits(24)? as usize;
@@ -19,7 +19,7 @@ pub fn unwrap(stored: &[u8]) -> Result<(bool, Vec<u8>)> {
 	Ok((compressed, if compressed { lzss_decompress(&data)? } else { data }))
 }
 
-pub fn wrap(data: &[u8]) -> Vec<u8> {
+fn wrap(data: &[u8]) -> Vec<u8> {
 	let mut writer = BitWriter::with_capacity(data.len() + 4);
 	writer.write_bit(false);
 	writer.write_bits(data.len() as u32, 24);
@@ -84,7 +84,7 @@ fn read_cstr(data: &[u8], pos: &mut usize) -> Result<String> {
 }
 
 impl Manifest {
-	pub fn parse(data: &[u8]) -> Result<Self> {
+	fn parse(data: &[u8]) -> Result<Self> {
 		ensure!(data.len() >= 6, "manifest too short");
 		let read_u16 = |offset: usize| usize::from(u16::from_le_bytes([data[offset], data[offset + 1]]));
 		let (ext_count, dir_count, file_count) = (read_u16(0), read_u16(2), read_u16(4));
@@ -120,7 +120,7 @@ impl Manifest {
 		Ok(Self { files, pad, pad_bits })
 	}
 
-	pub fn encode(&self) -> Result<Vec<u8>> {
+	fn encode(&self) -> Result<Vec<u8>> {
 		fn intern<'a>(list: &mut Vec<&'a str>, value: &'a str) -> usize {
 			list.iter().position(|x| *x == value).unwrap_or_else(|| {
 				list.push(value);
@@ -175,13 +175,13 @@ impl Manifest {
 	}
 }
 
-pub enum Edit {
+pub(crate) enum Edit {
 	Keep,
 	Rename(String),
 	Drop,
 }
 
-pub fn rewrite(stored: &[u8], edit: impl Fn(&str) -> Edit) -> Result<Option<(Vec<u8>, usize)>> {
+pub(crate) fn rewrite(stored: &[u8], edit: impl Fn(&str) -> Edit) -> Result<Option<(Vec<u8>, usize)>> {
 	let (_, raw) = unwrap(stored)?;
 	let mut manifest = Manifest::parse(&raw)?;
 	ensure!(
@@ -214,12 +214,12 @@ pub fn rewrite(stored: &[u8], edit: impl Fn(&str) -> Edit) -> Result<Option<(Vec
 	Ok(Some((wrap(&manifest.encode()?), changed)))
 }
 
-pub fn list_files(stored: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn list_files(stored: &[u8]) -> Result<Vec<String>> {
 	let (_, raw) = unwrap(stored)?;
 	Ok(Manifest::parse(&raw)?.files)
 }
 
-pub fn append_missing(stored: &[u8], additions: &[String]) -> Result<(Vec<u8>, u64)> {
+pub(crate) fn append_missing(stored: &[u8], additions: &[String]) -> Result<(Vec<u8>, u64)> {
 	let (_, raw) = unwrap(stored)?;
 	let mut manifest = Manifest::parse(&raw)?;
 	let present: HashSet<&str> = manifest.files.iter().map(String::as_str).collect();

@@ -99,7 +99,7 @@ pub(crate) struct PawnFields {
 }
 
 impl PawnFields {
-	pub fn new(named: &NamedSchema) -> Result<Self> {
+	pub(super) fn new(named: &NamedSchema) -> Result<Self> {
 		let pawn = named
 			.class_id(PAWN_CLASS_NAME)
 			.context("14155 target schema lacks CCSPlayerPawn")?;
@@ -130,7 +130,7 @@ impl PawnFields {
 		})
 	}
 
-	pub fn apply(
+	pub(super) fn apply(
 		&mut self,
 		schema: &Schema,
 		entries: &mut Vec<Entry>,

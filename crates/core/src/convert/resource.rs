@@ -50,19 +50,19 @@ fn murmur64b(data: &[u8], seed: u64) -> u64 {
 	(u64::from(h1) << 32) | u64::from(h2)
 }
 
-pub fn resource_id(path: &str) -> u64 {
+pub(crate) fn resource_id(path: &str) -> u64 {
 	murmur64b(path.to_ascii_lowercase().as_bytes(), RESOURCE_ID_SEED)
 }
 
 // Compiled model mesh groups (`<group>_@<choice>_#&<mesh>`), indexed in order of first appearance.
-pub struct BodyGroupLayout {
+pub(crate) struct BodyGroupLayout {
 	group_names: Vec<String>,
 	// Bit index `i` in `m_MeshGroupMask` corresponds to `mesh_entries[i] = (group_index, choice_value)`.
 	mesh_entries: Vec<(usize, u32)>,
 }
 
 impl BodyGroupLayout {
-	pub fn parse(model_path: &str, mesh_names: &[String]) -> Result<Self> {
+	fn parse(model_path: &str, mesh_names: &[String]) -> Result<Self> {
 		let mut layout = Self {
 			group_names: Vec::new(),
 			mesh_entries: Vec::with_capacity(mesh_names.len()),
@@ -86,19 +86,19 @@ impl BodyGroupLayout {
 		Ok(layout)
 	}
 
-	pub fn group_count(&self) -> usize {
+	fn group_count(&self) -> usize {
 		self.group_names.len()
 	}
 
-	pub fn group_index(&self, name: &str) -> Option<usize> {
+	fn group_index(&self, name: &str) -> Option<usize> {
 		self.group_names.iter().position(|g| g == name)
 	}
 
-	pub fn choice_count(&self, group_idx: usize) -> u32 {
+	fn choice_count(&self, group_idx: usize) -> u32 {
 		self.mesh_entries.iter().filter(|&&(g, _)| g == group_idx).count() as u32
 	}
 
-	pub fn mask_for_choices(&self, choices: &[u32]) -> u64 {
+	fn mask_for_choices(&self, choices: &[u32]) -> u64 {
 		self.mesh_entries
 			.iter()
 			.enumerate()
@@ -107,7 +107,7 @@ impl BodyGroupLayout {
 	}
 }
 
-pub fn load_body_group_map(entries: &[(String, Vec<String>)]) -> Result<HashMap<u64, BodyGroupLayout>> {
+pub(crate) fn load_body_group_map(entries: &[(String, Vec<String>)]) -> Result<HashMap<u64, BodyGroupLayout>> {
 	let mut map = HashMap::with_capacity(entries.len());
 	for (path, mesh_names) in entries {
 		map.insert(resource_id(path), BodyGroupLayout::parse(path, mesh_names)?);
@@ -134,7 +134,7 @@ struct PawnAppearance {
 
 // Recomputes pawn `m_MeshGroupMask` and `m_nBodyGroupChoices` from model mesh-group layouts,
 // defuser state, and custom gloves while keeping `DEM_FullPacket` checkpoints isolated.
-pub struct PawnAppearanceTracker<'a> {
+pub(crate) struct PawnAppearanceTracker<'a> {
 	target_schema: &'a Schema,
 	layouts: HashMap<u64, BodyGroupLayout>,
 	paths: Option<AppearancePaths>,
@@ -144,7 +144,11 @@ pub struct PawnAppearanceTracker<'a> {
 }
 
 impl<'a> PawnAppearanceTracker<'a> {
-	pub fn new(target_schema: &'a Schema, target_named: &NamedSchema, layouts: HashMap<u64, BodyGroupLayout>) -> Self {
+	pub(crate) fn new(
+		target_schema: &'a Schema,
+		target_named: &NamedSchema,
+		layouts: HashMap<u64, BodyGroupLayout>,
+	) -> Self {
 		let paths = target_named.class_id(PAWN_CLASS_NAME).and_then(|pawn_class| {
 			let model_key = format!("{MODEL_STATE_PREFIX}/m_hModel");
 			let mask_key = format!("{MODEL_STATE_PREFIX}/m_MeshGroupMask");
@@ -168,11 +172,11 @@ impl<'a> PawnAppearanceTracker<'a> {
 		}
 	}
 
-	pub fn is_pawn_class(&self, target_class: u32) -> bool {
+	pub(crate) fn is_pawn_class(&self, target_class: u32) -> bool {
 		self.paths.is_some_and(|p| p.pawn_class == target_class)
 	}
 
-	pub fn record_baseline(&mut self, target_class: u32, fields: &[FieldValue]) -> Result<()> {
+	pub(crate) fn record_baseline(&mut self, target_class: u32, fields: &[FieldValue]) -> Result<()> {
 		let Some(paths) = self.paths.filter(|p| p.pawn_class == target_class) else {
 			return Ok(());
 		};
@@ -209,7 +213,7 @@ impl<'a> PawnAppearanceTracker<'a> {
 		Some((layout.mask_for_choices(&choices), choices))
 	}
 
-	pub fn apply_to_entity(
+	pub(crate) fn apply_to_entity(
 		&mut self,
 		entity_index: i32,
 		target_class: u32,
@@ -267,7 +271,7 @@ impl<'a> PawnAppearanceTracker<'a> {
 		Ok(())
 	}
 
-	pub fn unknown_model_count(&self) -> u64 {
+	pub(crate) fn unknown_model_count(&self) -> u64 {
 		self.unknown_models
 	}
 }

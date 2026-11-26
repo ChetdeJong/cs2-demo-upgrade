@@ -23,7 +23,7 @@ impl TrackedPawnMotion {
 }
 
 // Synthesizes 14089 `m_vecVelocity` from pre-14089 pawn position deltas (cell + local offset).
-pub struct PawnVelocityTracker<'a> {
+pub(super) struct PawnVelocityTracker<'a> {
 	source_schema: &'a Schema,
 	source_pawn_class: u32,
 	target_pawn_class: u32,
@@ -35,7 +35,11 @@ pub struct PawnVelocityTracker<'a> {
 }
 
 impl<'a> PawnVelocityTracker<'a> {
-	pub fn new(source_schema: &'a Schema, source_named: &NamedSchema, target_named: &NamedSchema) -> Result<Self> {
+	pub(super) fn new(
+		source_schema: &'a Schema,
+		source_named: &NamedSchema,
+		target_named: &NamedSchema,
+	) -> Result<Self> {
 		let source_pawn_class = source_named
 			.class_id(PAWN_CLASS_NAME)
 			.context("source schema lacks CCSPlayerPawn")?;
@@ -101,7 +105,7 @@ impl<'a> PawnVelocityTracker<'a> {
 		Ok(updated)
 	}
 
-	pub fn observe_packet(&mut self, entries: &[Entry], server_tick: u32) -> Result<Vec<(i32, [f32; 3])>> {
+	pub(super) fn observe_packet(&mut self, entries: &[Entry], server_tick: u32) -> Result<Vec<(i32, [f32; 3])>> {
 		let mut changed = Vec::new();
 		let mut active_this_tick = HashSet::new();
 
@@ -182,13 +186,13 @@ impl<'a> PawnVelocityTracker<'a> {
 		out
 	}
 
-	pub fn inject_updates(&self, converted: &mut Vec<Entry>, moved: &[(i32, [f32; 3])], has_pvs: bool) {
+	pub(super) fn inject_updates(&self, converted: &mut Vec<Entry>, moved: &[(i32, [f32; 3])], has_pvs: bool) {
 		for &(entity_index, velocity) in moved {
 			field_ops::merge_entity_fields(converted, entity_index, has_pvs, self.encode_velocity(velocity));
 		}
 	}
 
-	pub fn inject_checkpoint_velocities(&self, converted: &mut [Entry]) {
+	pub(super) fn inject_checkpoint_velocities(&self, converted: &mut [Entry]) {
 		for entry in converted {
 			if let Command::Create { class_id, fields, .. } = &mut entry.command
 				&& *class_id == self.target_pawn_class

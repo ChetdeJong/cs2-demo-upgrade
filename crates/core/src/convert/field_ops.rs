@@ -83,15 +83,15 @@ pub(crate) fn decode_u64(schema: &Schema, class_id: u32, path: &Path, bits: &Bit
 pub(crate) struct FieldEditor<'a>(&'a mut Vec<FieldValue>);
 
 impl<'a> FieldEditor<'a> {
-	pub fn new(fields: &'a mut Vec<FieldValue>) -> Self {
+	pub(crate) fn new(fields: &'a mut Vec<FieldValue>) -> Self {
 		Self(fields)
 	}
 
-	pub fn find(&self, path: &Path) -> Option<&Bits> {
+	pub(crate) fn find(&self, path: &Path) -> Option<&Bits> {
 		self.0.iter().find(|f| f.path == *path).map(|f| &f.value)
 	}
 
-	pub fn upsert(&mut self, path: Path, value: Bits) {
+	pub(crate) fn upsert(&mut self, path: Path, value: Bits) {
 		let entry = FieldValue { path, value };
 		match self
 			.0
@@ -102,19 +102,19 @@ impl<'a> FieldEditor<'a> {
 		}
 	}
 
-	pub fn upsert_all(&mut self, items: impl IntoIterator<Item = FieldValue>) {
+	pub(crate) fn upsert_all(&mut self, items: impl IntoIterator<Item = FieldValue>) {
 		for item in items {
 			self.upsert(item.path, item.value);
 		}
 	}
 
-	pub fn copy_if_present(&mut self, from: &Path, to: Path) {
+	pub(crate) fn copy_if_present(&mut self, from: &Path, to: Path) {
 		if let Some(value) = self.find(from).cloned() {
 			self.upsert(to, value);
 		}
 	}
 
-	pub fn set_body_group_choices(&mut self, base_path: &Path, choices: &[u32]) {
+	pub(crate) fn set_body_group_choices(&mut self, base_path: &Path, choices: &[u32]) {
 		let prefix = base_path.as_slice();
 		self.0.retain(|f| !f.path.as_slice().starts_with(prefix));
 		self.upsert(*base_path, Bits::varint(choices.len() as u64));

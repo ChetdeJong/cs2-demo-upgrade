@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 // `WPN_ANIMSTATE_*` values from CS2 1.40.8.9 client schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum WeaponState {
+pub(super) enum WeaponState {
 	Dropped = 1,
 	Holstered = 10,
 	Deploy = 11,
@@ -27,7 +27,7 @@ pub enum WeaponState {
 }
 
 impl WeaponState {
-	pub fn as_u32(self) -> u32 {
+	pub(super) fn as_u32(self) -> u32 {
 		self as u32
 	}
 }
@@ -281,7 +281,7 @@ struct TargetAnimPaths {
 }
 
 // Tracks pre-14089 weapon/pawn state and synthesizes 14089 `m_iWeaponGameplayAnimState` + timestamps.
-pub struct WeaponAnimTracker<'a> {
+pub(super) struct WeaponAnimTracker<'a> {
 	source_schema: &'a Schema,
 	source_named: &'a NamedSchema,
 	target_named: &'a NamedSchema,
@@ -297,7 +297,7 @@ pub struct WeaponAnimTracker<'a> {
 }
 
 impl<'a> WeaponAnimTracker<'a> {
-	pub fn new(source_schema: &'a Schema, source_named: &'a NamedSchema, target_named: &'a NamedSchema) -> Self {
+	pub(super) fn new(source_schema: &'a Schema, source_named: &'a NamedSchema, target_named: &'a NamedSchema) -> Self {
 		Self {
 			source_schema,
 			source_named,
@@ -362,7 +362,12 @@ impl<'a> WeaponAnimTracker<'a> {
 		})
 	}
 
-	pub fn observe_packet(&mut self, entries: &[Entry], classes: &EntityClasses, server_tick: u32) -> Result<Vec<i32>> {
+	pub(super) fn observe_packet(
+		&mut self,
+		entries: &[Entry],
+		classes: &EntityClasses,
+		server_tick: u32,
+	) -> Result<Vec<i32>> {
 		let mut inputs: BTreeMap<i32, TickInputs> = BTreeMap::new();
 		self.observe_pawns(entries, classes, &mut inputs)?;
 		self.observe_weapons(entries, classes, &mut inputs)?;
@@ -525,7 +530,7 @@ impl<'a> WeaponAnimTracker<'a> {
 		Ok(())
 	}
 
-	pub fn inject_states(
+	pub(super) fn inject_states(
 		&mut self,
 		converted: &mut Vec<Entry>,
 		restarted: &[i32],

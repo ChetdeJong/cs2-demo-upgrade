@@ -13,32 +13,32 @@ use std::collections::HashMap;
 // https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/demo.proto
 // https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/netmessages.proto
 mod tag {
-	pub const SEND_TABLES_DATA: u32 = 1;
+	pub(super) const SEND_TABLES_DATA: u32 = 1;
 
-	pub const CLASS_INFO_CLASSES: u32 = 1;
-	pub const CLASS_ID: u32 = 1;
-	pub const CLASS_NETWORK_NAME: u32 = 2;
+	pub(super) const CLASS_INFO_CLASSES: u32 = 1;
+	pub(super) const CLASS_ID: u32 = 1;
+	pub(super) const CLASS_NETWORK_NAME: u32 = 2;
 
-	pub const FLATTENED_SERIALIZERS: u32 = 1;
-	pub const FLATTENED_SYMBOLS: u32 = 2;
-	pub const FLATTENED_FIELDS: u32 = 3;
+	pub(super) const FLATTENED_SERIALIZERS: u32 = 1;
+	pub(super) const FLATTENED_SYMBOLS: u32 = 2;
+	pub(super) const FLATTENED_FIELDS: u32 = 3;
 
-	pub const SERIALIZER_NAME_SYM: u32 = 1;
-	pub const SERIALIZER_VERSION: u32 = 2;
-	pub const SERIALIZER_FIELDS_INDEX: u32 = 3;
+	pub(super) const SERIALIZER_NAME_SYM: u32 = 1;
+	pub(super) const SERIALIZER_VERSION: u32 = 2;
+	pub(super) const SERIALIZER_FIELDS_INDEX: u32 = 3;
 
-	pub const FIELD_VAR_TYPE_SYM: u32 = 1;
-	pub const FIELD_VAR_NAME_SYM: u32 = 2;
-	pub const FIELD_BIT_COUNT: u32 = 3;
-	pub const FIELD_LOW_VALUE: u32 = 4;
-	pub const FIELD_HIGH_VALUE: u32 = 5;
-	pub const FIELD_ENCODE_FLAGS: u32 = 6;
-	pub const FIELD_SERIALIZER_NAME_SYM: u32 = 7;
-	pub const FIELD_SERIALIZER_VERSION: u32 = 8;
-	pub const FIELD_SEND_NODE_SYM: u32 = 9;
-	pub const FIELD_VAR_ENCODER_SYM: u32 = 10;
-	pub const FIELD_POLYMORPHIC_TYPES: u32 = 11;
-	pub const FIELD_VAR_SERIALIZER_SYM: u32 = 12;
+	pub(super) const FIELD_VAR_TYPE_SYM: u32 = 1;
+	pub(super) const FIELD_VAR_NAME_SYM: u32 = 2;
+	pub(super) const FIELD_BIT_COUNT: u32 = 3;
+	pub(super) const FIELD_LOW_VALUE: u32 = 4;
+	pub(super) const FIELD_HIGH_VALUE: u32 = 5;
+	pub(super) const FIELD_ENCODE_FLAGS: u32 = 6;
+	pub(super) const FIELD_SERIALIZER_NAME_SYM: u32 = 7;
+	pub(super) const FIELD_SERIALIZER_VERSION: u32 = 8;
+	pub(super) const FIELD_SEND_NODE_SYM: u32 = 9;
+	pub(super) const FIELD_VAR_ENCODER_SYM: u32 = 10;
+	pub(super) const FIELD_POLYMORPHIC_TYPES: u32 = 11;
+	pub(super) const FIELD_VAR_SERIALIZER_SYM: u32 = 12;
 }
 
 // Source 2 send-table path resolution caps at 6 indices (matching engine and demoparser).
