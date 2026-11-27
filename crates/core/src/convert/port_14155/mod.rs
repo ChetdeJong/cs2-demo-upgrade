@@ -1,9 +1,25 @@
 #[cfg(feature = "pack-assets")]
+mod ag2_compile;
+#[cfg(feature = "pack-assets")]
+mod ag2_eval;
+#[cfg(feature = "pack-assets")]
+mod ag2_expr;
+#[cfg(feature = "pack-assets")]
+mod ag2_symbols;
+#[cfg(feature = "pack-assets")]
 mod check;
 #[cfg(feature = "pack-assets")]
-mod pawn_fields;
+mod effects;
+#[cfg(feature = "pack-assets")]
+mod inputs;
 #[cfg(feature = "pack-assets")]
 mod port;
+#[cfg(feature = "pack-assets")]
+mod recipe;
+#[cfg(feature = "pack-assets")]
+mod tracker;
+#[cfg(feature = "pack-assets")]
+mod weapons;
 
 use crate::convert::schema_map::{PAWN_CLASS_NAME, SchemaRules};
 
@@ -11,6 +27,28 @@ use crate::convert::schema_map::{PAWN_CLASS_NAME, SchemaRules};
 pub use check::check_output;
 #[cfg(feature = "pack-assets")]
 pub use port::{Report, run};
+
+#[cfg(feature = "pack-assets")]
+pub(super) const FL_ONGROUND: u32 = 1;
+
+#[cfg(feature = "pack-assets")]
+pub(super) fn is_weapon_class(
+	schema: &crate::codec::Schema,
+	named: &crate::convert::schema_map::NamedSchema,
+	class_id: u32,
+) -> bool {
+	schema.class_name(class_id) != PAWN_CLASS_NAME
+		&& named
+			.find_path(
+				class_id,
+				&[
+					"CBodyComponent",
+					"m_animationController/m_nSecondarySkeletonMasterCount",
+				],
+			)
+			.is_some()
+		&& named.find_path(class_id, &["m_iClip1"]).is_some()
+}
 
 pub const SOURCE_FIRST: i32 = 14130;
 pub const SOURCE_LAST: i32 = 14141;

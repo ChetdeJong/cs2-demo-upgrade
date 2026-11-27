@@ -245,13 +245,17 @@ fn format_14130_stats(report: &port_14130::Report) -> String {
 
 fn format_14155_stats(report: &port_14155::Report) -> (Vec<String>, Vec<String>) {
 	let verbose_lines = vec![format!(
-		"port14155: frames {}, entities removed {}, fields copied {}, requantised {}, dropped {}, resources remapped {}",
+		"port14155: frames {}, entities removed {}, fields copied {}, requantised {}, dropped {}, resources remapped {}, recipes {}, particles {}, mag drops {}, flinches {}",
 		report.frames,
 		report.entities_removed,
 		report.fields_copied,
 		report.fields_requantised,
 		report.fields_dropped,
 		report.resources_remapped,
+		report.recipes_emitted,
+		report.particles_emitted,
+		report.mag_drops_emitted,
+		report.flinches_triggered,
 	)];
 	let mut warnings = Vec::new();
 	if report.unknown_pawn_models > 0 {

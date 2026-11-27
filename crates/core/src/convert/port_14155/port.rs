@@ -1,4 +1,5 @@
-use super::pawn_fields::PawnFields;
+use super::effects::{self, EffectEmitter, GameEventTracker, PlayerHurtEvent};
+use super::tracker::Ag2Tracker;
 use super::{SCHEMA_RULES, SOURCE_FIRST, SOURCE_LAST, TARGET_PATCH};
 use crate::assets::{self, Remap14155};
 use crate::codec::{self, Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema, Value};
@@ -9,12 +10,15 @@ use crate::convert::manifest::{self, Edit};
 use crate::convert::progress::{self, Progress};
 use crate::convert::resource::{self, PawnAppearanceTracker};
 use crate::convert::schema_map::{NamedSchema, PAWN_CLASS_NAME, SchemaMapper};
-use crate::convert::string_tables::{self, ANIM_TASK_TYPES_TABLE, BaselineDecision, BaselineRewriter, ReferenceTable};
+use crate::convert::string_tables::{
+	self, ANIM_ASSET_DATA_TABLE, ANIM_TASK_TYPES_TABLE, BaselineDecision, BaselineRewriter, ReferenceTable,
+};
 use crate::demo::packet::{self, field, msg};
 use crate::demo::{self, Demo, DemoWriter, Frame, NetMessage, cmd, netmsg, pb};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Seek, Write};
+use std::sync::OnceLock;
 
 pub(super) const MOVED_MODEL_PREFIX: &str = "characters/models/";
 // `CUtlStringToken` (MurmurHash2, seed 0x31415926) of "weapon_center": attachment 14155 parents owned weapons to.
@@ -47,6 +51,10 @@ pub struct Report {
 	pub resources_remapped: u64,
 	pub unknown_pawn_models: u64,
 	pub hit_bones_unmapped: u64,
+	pub recipes_emitted: u64,
+	pub particles_emitted: u64,
+	pub mag_drops_emitted: u64,
+	pub flinches_triggered: u64,
 }
 
 pub(super) struct TargetBundle {
@@ -57,18 +65,74 @@ pub(super) struct TargetBundle {
 	schema: Schema,
 	named: NamedSchema,
 	pub(super) anim_task_types: ReferenceTable,
+	pub(super) anim_asset_data: ReferenceTable,
+	pub(super) pawn_static_ag2: Vec<FieldValue>,
 	baseline_defaults: HashMap<u32, Vec<FieldValue>>,
 	pub(super) remap: Remap14155,
+	ag2: crate::assets::ag2::Ag2Bundle,
+	ag2_syms: super::ag2_symbols::Ag2Symbols,
+}
+
+fn build_anim_asset_data(
+	def: &assets::AnimAssetDataDef,
+	mut weapon_skeletons: Vec<(String, Vec<String>)>,
+) -> Result<ReferenceTable> {
+	weapon_skeletons.sort_by(|a, b| a.0.cmp(&b.0));
+
+	let mut entries = Vec::with_capacity(2 + weapon_skeletons.len());
+
+	let mut graph_payload = Vec::new();
+	graph_payload.extend_from_slice(&def.worldmodel_graph_version.to_le_bytes());
+	graph_payload.extend_from_slice(&u32::try_from(def.worldmodel_graph_resources.len())?.to_le_bytes());
+	for res in &def.worldmodel_graph_resources {
+		graph_payload.extend_from_slice(res.as_bytes());
+		graph_payload.push(0);
+	}
+	entries.push((def.worldmodel_graph_key.clone(), graph_payload));
+	entries.push((def.character_skeleton_key.clone(), def.character_skeleton_data.clone()));
+
+	for (key, bones) in weapon_skeletons {
+		let mut payload = Vec::new();
+		payload.extend_from_slice(&1u32.to_le_bytes());
+		payload.extend_from_slice(&u32::try_from(bones.len())?.to_le_bytes());
+		for bone in bones {
+			payload.extend_from_slice(bone.as_bytes());
+			payload.push(0);
+		}
+		payload.extend_from_slice(&0u32.to_le_bytes());
+		entries.push((key, payload));
+	}
+
+	ReferenceTable::build(
+		ANIM_ASSET_DATA_TABLE.to_string(),
+		&def.format,
+		def.data_compressed,
+		entries,
+	)
 }
 
 impl TargetBundle {
-	pub(super) fn load() -> Result<Self> {
+	pub(super) fn get() -> Result<&'static Self> {
+		static TARGET: OnceLock<Result<TargetBundle, String>> = OnceLock::new();
+		match TARGET.get_or_init(|| Self::load().map_err(|e| format!("{e:#}"))) {
+			Ok(bundle) => Ok(bundle),
+			Err(msg) => anyhow::bail!("{msg}"),
+		}
+	}
+
+	fn load() -> Result<Self> {
 		let target = assets::target_14155()?;
 		ensure!(
 			target.patch_version == TARGET_PATCH,
 			"embedded 14155 target has patch_version {}",
 			target.patch_version
 		);
+		let weapon_skeletons = assets::weapon_skeletons_14155()?;
+		let ag2 = assets::ag2_bundle_14155()?;
+		#[cfg(debug_assertions)]
+		ag2.validate()?;
+		let ag2_syms =
+			super::ag2_symbols::Ag2Symbols::from_bundle(&ag2, &target.anim_asset_data.worldmodel_graph_resources)?;
 		let schema = Schema::from_frames(&target.send_tables, &target.class_info)?;
 		let named = NamedSchema::from_schema(&schema)?;
 		let anim_task_types = ReferenceTable::build(
@@ -77,6 +141,7 @@ impl TargetBundle {
 			target.anim_task_types.data_compressed,
 			target.anim_task_types.entries,
 		)?;
+		let anim_asset_data = build_anim_asset_data(&target.anim_asset_data, weapon_skeletons)?;
 		let mut baseline_defaults = HashMap::with_capacity(target.baseline_defaults.len());
 		for (class_name, fields) in target.baseline_defaults {
 			let class_id = named
@@ -93,8 +158,12 @@ impl TargetBundle {
 			schema,
 			named,
 			anim_task_types,
+			anim_asset_data,
+			pawn_static_ag2: target.pawn_static_ag2,
 			baseline_defaults,
 			remap,
+			ag2,
+			ag2_syms,
 		})
 	}
 }
@@ -155,8 +224,12 @@ struct Port14155<'a> {
 	baselines: BaselineRewriter,
 	baseline_cache: HashMap<BaselinePair, BaselinePair>,
 	pawn_appearance: PawnAppearanceTracker<'a>,
-	pawn_fields: PawnFields,
 	pawn_paths: PawnPaths,
+	ag2_tracker: Ag2Tracker,
+	has_dropped_classes: bool,
+	game_events: GameEventTracker,
+	effects: EffectEmitter,
+	pending_hurt: Vec<PlayerHurtEvent>,
 	weapon_attach_paths: BTreeMap<u32, Option<(Path, Path)>>,
 	last_sign_on_create: Option<(usize, usize)>,
 	verify: Verify,
@@ -188,8 +261,9 @@ impl<'a> Port14155<'a> {
 		);
 		let mesh_groups = resource::load_body_group_map(&assets::mesh_groups_14155()?)?;
 		let pawn_appearance = PawnAppearanceTracker::new(&target.schema, &target.named, mesh_groups);
-		let pawn_fields = PawnFields::new(&target.named)?;
 		let pawn_paths = PawnPaths::resolve(&target.schema, &target.named)?;
+		let ag2_tracker = Ag2Tracker::new(&target.schema, &target.named)?;
+		let has_dropped_classes = (0..source_schema.classes.len() as u32).any(|c| mapper.map_class_opt(c).is_none());
 		let last_sign_on_create = find_last_sign_on_create(src)?;
 
 		Ok(Self {
@@ -199,8 +273,12 @@ impl<'a> Port14155<'a> {
 			baselines: BaselineRewriter::default(),
 			baseline_cache: HashMap::new(),
 			pawn_appearance,
-			pawn_fields,
 			pawn_paths,
+			ag2_tracker,
+			has_dropped_classes,
+			game_events: GameEventTracker::default(),
+			effects: EffectEmitter::default(),
+			pending_hurt: Vec::new(),
 			weapon_attach_paths: BTreeMap::new(),
 			last_sign_on_create,
 			verify,
@@ -293,6 +371,12 @@ impl<'a> Port14155<'a> {
 			.unwrap_or(patched))
 	}
 
+	fn apply_pawn_static_ag2(&self, class_id: u32, fields: &mut Vec<FieldValue>) {
+		if class_id == self.pawn_paths.pawn {
+			FieldEditor::new(fields).upsert_all(self.target.pawn_static_ag2.iter().cloned());
+		}
+	}
+
 	fn mark_processed(&self, class_id: u32, fields: &mut Vec<FieldValue>) {
 		if class_id != self.pawn_paths.pawn {
 			return;
@@ -344,17 +428,7 @@ impl<'a> Port14155<'a> {
 			return Ok(*cached);
 		}
 		let named = &self.target.named;
-		let is_weapon = named
-			.find_path(
-				class_id,
-				&[
-					"CBodyComponent",
-					"m_animationController/m_nSecondarySkeletonMasterCount",
-				],
-			)
-			.is_some()
-			&& named.find_path(class_id, &["m_iClip1"]).is_some()
-			&& self.target.schema.class_name(class_id) != PAWN_CLASS_NAME;
+		let is_weapon = super::is_weapon_class(&self.target.schema, named, class_id);
 		let found = match (
 			is_weapon,
 			named.find_path(class_id, &["CBodyComponent", "m_skeletonInstance/m_hParent"]),
@@ -409,13 +483,28 @@ impl<'a> Port14155<'a> {
 		};
 		let need_pawn_baseline =
 			record_pawn_baseline && suffix.is_none() && self.pawn_appearance.is_pawn_class(target_class);
+		let need_ag2_baseline = record_pawn_baseline
+			&& suffix.is_none()
+			&& self
+				.ag2_tracker
+				.wants_baseline(&self.target.schema, &self.target.named, target_class)?;
 
 		let cache_key = (key.to_vec(), data.to_vec());
 		let (new_key, new_data) = if let Some(hit) = self.baseline_cache.get(&cache_key) {
 			let pair = hit.clone();
-			if need_pawn_baseline {
+			if need_pawn_baseline || need_ag2_baseline {
 				let (decoded, _) = codec::decode_fields(&self.target.schema, target_class, &pair.1)?;
-				self.pawn_appearance.record_baseline(target_class, &decoded)?;
+				if need_pawn_baseline {
+					self.pawn_appearance.record_baseline(target_class, &decoded)?;
+				}
+				if need_ag2_baseline {
+					self.ag2_tracker.record_baseline(
+						&self.target.schema,
+						&self.target.named,
+						target_class,
+						&decoded,
+					)?;
+				}
 			}
 			pair
 		} else {
@@ -443,6 +532,12 @@ impl<'a> Port14155<'a> {
 				target_fields.extend(added);
 				target_fields.sort_by_key(|a| a.path);
 			}
+			if let Some(h_seq) =
+				self.ag2_tracker
+					.weapon_h_sequence_path(&self.target.schema, &self.target.named, target_class)?
+			{
+				target_fields.retain(|f| f.path != h_seq);
+			}
 
 			let encoded = codec::encode_fields(&target_fields, None)?;
 			if self.verify == Verify::On {
@@ -456,6 +551,14 @@ impl<'a> Port14155<'a> {
 			}
 			if need_pawn_baseline {
 				self.pawn_appearance.record_baseline(target_class, &target_fields)?;
+			}
+			if need_ag2_baseline {
+				self.ag2_tracker.record_baseline(
+					&self.target.schema,
+					&self.target.named,
+					target_class,
+					&target_fields,
+				)?;
 			}
 
 			let formatted_key = match suffix {
@@ -474,10 +577,8 @@ impl<'a> Port14155<'a> {
 	}
 
 	fn rewrite_snapshot(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
-		let anim_ref = &self.target.anim_task_types;
-		string_tables::rewrite_snapshot(bytes, true, &[anim_ref], |k, v| {
-			self.convert_baseline_entry(k, v, false)
-		})
+		let refs = [&self.target.anim_task_types, &self.target.anim_asset_data];
+		string_tables::rewrite_snapshot(bytes, true, &refs, |k, v| self.convert_baseline_entry(k, v, false))
 	}
 
 	fn port_packet_frame(&mut self, frame: &Frame<'_>) -> Result<Vec<u8>> {
@@ -489,7 +590,7 @@ impl<'a> Port14155<'a> {
 		}
 
 		let mut stream = netmsg::split(packet::stream(frame.cmd, &data)?)?;
-		if let Some(tick_msg) = stream.messages.iter().find(|m| m.msg_type == msg::NET_TICK) {
+		if !is_full_packet && let Some(tick_msg) = stream.messages.iter().find(|m| m.msg_type == msg::NET_TICK) {
 			self.server_tick = pb::get_varint(&tick_msg.payload, field::NET_TICK_TICK)?.unwrap_or(0) as u32;
 		}
 
@@ -500,6 +601,7 @@ impl<'a> Port14155<'a> {
 		};
 
 		let mut stream_changed = false;
+		let mut extra_msgs = Vec::new();
 		for message in &mut stream.messages {
 			let replacement = match message.msg_type {
 				msg::SVC_SERVER_INFO => Some(self.patch_server_info(&message.payload)?),
@@ -510,16 +612,21 @@ impl<'a> Port14155<'a> {
 				msg::SVC_CLEAR_ALL_STRING_TABLES | msg::SVC_CREATE_STRING_TABLE | msg::SVC_UPDATE_STRING_TABLE
 					if !is_full_packet =>
 				{
-					let anim_ref = &self.target.anim_task_types;
+					let refs = [&self.target.anim_task_types, &self.target.anim_asset_data];
 					let mut baselines = std::mem::take(&mut self.baselines);
-					let result = baselines.rewrite_message(message, true, &[anim_ref], |k, v| {
-						self.convert_baseline_entry(k, v, true)
-					});
+					let result =
+						baselines.rewrite_message(message, true, &refs, |k, v| self.convert_baseline_entry(k, v, true));
 					self.baselines = baselines;
 					result?
 				}
+				msg::GE_SOURCE1_LEGACY_GAME_EVENT_LIST | msg::GE_SOURCE1_LEGACY_GAME_EVENT if !is_full_packet => {
+					if let Some(hurt) = self.game_events.observe(message)? {
+						self.pending_hurt.push(hurt);
+					}
+					None
+				}
 				msg::SVC_PACKET_ENTITIES => {
-					Some(self.port_entity_message(message, is_full_packet, &mut live_source)?)
+					Some(self.port_entity_message(message, is_full_packet, &mut live_source, &mut extra_msgs)?)
 				}
 				_ => None,
 			};
@@ -532,13 +639,18 @@ impl<'a> Port14155<'a> {
 		if let Some((signon_frame, after_idx)) = self.last_sign_on_create
 			&& signon_frame == frame.index
 		{
-			let anim_ref = &self.target.anim_task_types;
+			let refs = [&self.target.anim_task_types, &self.target.anim_asset_data];
 			if self
 				.baselines
-				.inject_missing_creates(&mut stream.messages, after_idx, &[anim_ref])?
+				.inject_missing_creates(&mut stream.messages, after_idx, &refs)?
 			{
 				stream_changed = true;
 			}
+		}
+
+		if !is_full_packet && frame.cmd == cmd::PACKET && !extra_msgs.is_empty() {
+			effects::splice_before_net_tick(&mut stream.messages, extra_msgs);
+			stream_changed = true;
 		}
 
 		if !is_full_packet {
@@ -555,6 +667,7 @@ impl<'a> Port14155<'a> {
 		message: &NetMessage,
 		is_full_packet: bool,
 		live_source: &mut EntityClasses,
+		extra_msgs: &mut Vec<NetMessage>,
 	) -> Result<Vec<u8>> {
 		let has_pvs =
 			pb::get_varint(&message.payload, field::PACKET_ENTITIES_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
@@ -563,24 +676,28 @@ impl<'a> Port14155<'a> {
 		} else {
 			self.output_classes.out_of_pvs_entities()
 		};
-		let before_classes = live_source.clone();
+		let before_classes = self.has_dropped_classes.then(|| live_source.clone());
 		let decoded = field_ops::decode_packet_entities(self.source_schema, live_source, &message.payload)?;
 
-		let kept: Vec<Entry> = decoded
-			.entries
-			.into_iter()
-			.filter(|entry| {
-				let class_id = match entry.command {
-					Command::Create { class_id, .. } => Some(class_id),
-					_ => before_classes.get(entry.index),
-				};
-				let drop = class_id.is_some_and(|c| self.mapper.map_class_opt(c).is_none());
-				if drop && matches!(entry.command, Command::Create { .. }) {
-					self.report.entities_removed += 1;
-				}
-				!drop
-			})
-			.collect();
+		let kept: Vec<Entry> = if let Some(before_classes) = &before_classes {
+			decoded
+				.entries
+				.into_iter()
+				.filter(|entry| {
+					let class_id = match entry.command {
+						Command::Create { class_id, .. } => Some(class_id),
+						_ => before_classes.get(entry.index),
+					};
+					let drop = class_id.is_some_and(|c| self.mapper.map_class_opt(c).is_none());
+					if drop && matches!(entry.command, Command::Create { .. }) {
+						self.report.entities_removed += 1;
+					}
+					!drop
+				})
+				.collect()
+		} else {
+			decoded.entries
+		};
 
 		let mut converted = Vec::with_capacity(kept.len());
 		for entry in &kept {
@@ -595,6 +712,7 @@ impl<'a> Port14155<'a> {
 					self.pawn_appearance
 						.apply_to_entity(entry.index, new_class, &mut mapped, true, is_full_packet)?;
 					self.mark_processed(new_class, &mut mapped);
+					self.apply_pawn_static_ag2(new_class, &mut mapped);
 					self.trim_anim_timing(new_class, &mut mapped)?;
 					self.renumber_hit_bones(new_class, &mut mapped)?;
 					self.attach_weapon(new_class, &mut mapped)?;
@@ -634,14 +752,27 @@ impl<'a> Port14155<'a> {
 			std::mem::take(&mut self.output_classes)
 		};
 
-		self.pawn_fields.apply(
-			&self.target.schema,
-			&mut converted,
-			&live_output,
+		let hurt_events = if is_full_packet {
+			Vec::new()
+		} else {
+			std::mem::take(&mut self.pending_hurt)
+		};
+		let mut ag2_ctx = super::tracker::ApplyCtx {
+			schema: &self.target.schema,
+			named: &self.target.named,
+			bundle: &self.target.ag2,
+			syms: &self.target.ag2_syms,
+			classes: &live_output,
+			out_of_pvs: &out_of_pvs,
+			hurt_events: &hurt_events,
 			has_pvs,
 			is_full_packet,
-			self.server_tick,
-		)?;
+			server_tick: self.server_tick,
+			effects: &mut self.effects,
+			extra_msgs,
+			report: &mut self.report,
+		};
+		self.ag2_tracker.apply(&mut ag2_ctx, &mut converted)?;
 
 		if !is_full_packet {
 			codec::drop_out_of_pvs_updates(&mut converted, &out_of_pvs);
@@ -700,6 +831,10 @@ impl<'a> Port14155<'a> {
 			self.baselines.has_table(ANIM_TASK_TYPES_TABLE),
 			"no create for string table {ANIM_TASK_TYPES_TABLE}"
 		);
+		ensure!(
+			self.baselines.has_table(ANIM_ASSET_DATA_TABLE),
+			"no create for string table {ANIM_ASSET_DATA_TABLE}"
+		);
 		self.report.bytes_out = bytes_out;
 		self.report.fields_copied = self.mapper.stats.fields_copied;
 		self.report.fields_requantised = self.mapper.stats.fields_requantised;
@@ -726,17 +861,19 @@ pub fn run<W: Write + Seek>(
 		demo::format_patch(SOURCE_LAST)
 	);
 
-	let target = TargetBundle::load()?;
+	let target = TargetBundle::get()?;
 	let source_schema = Schema::from_demo(src)?;
 	let source_named = NamedSchema::from_schema(&source_schema)?;
 	let total_frames = src.frames.len();
-	let mut port = Port14155::new(&target, &source_schema, &source_named, src, verify)?;
+	let mut port = Port14155::new(target, &source_schema, &source_named, src, verify)?;
 	let mut writer = DemoWriter::new(out, src.file_info_offset, src.spawn_groups_offset)?;
 
 	for frame in &src.frames {
 		progress::emit(on_progress, "port14155", frame.index, total_frames);
 		let ctx = || frame.describe();
 		let rewritten = match frame.cmd {
+			// 14141 (AG1) stored baked skeleton poses in DEM_AnimationHeader/DEM_AnimationData;
+			// 14155 (AG2) replaces them with m_SerializePoseRecipeAG2* entity fields, so drop these frames.
 			cmd::ANIMATION_HEADER | cmd::ANIMATION_DATA => continue,
 			cmd::FILE_HEADER => Some(port.patch_file_header(&frame.data()?).with_context(ctx)?),
 			cmd::SEND_TABLES => {
