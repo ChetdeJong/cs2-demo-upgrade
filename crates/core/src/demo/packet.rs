@@ -12,6 +12,10 @@ pub mod msg {
 	pub const SVC_UPDATE_STRING_TABLE: u32 = 45;
 	pub const SVC_CLEAR_ALL_STRING_TABLES: u32 = 51;
 	pub const SVC_PACKET_ENTITIES: u32 = 55;
+	pub const UM_PARTICLE_MANAGER: u32 = 145;
+	pub const GE_SOURCE1_LEGACY_GAME_EVENT_LIST: u32 = 205;
+	pub const GE_SOURCE1_LEGACY_GAME_EVENT: u32 = 207;
+	pub const CS_UM_WEAPON_MAG_DROP: u32 = 389;
 }
 
 pub mod field {

@@ -5,7 +5,7 @@ use crate::demo::packet::field;
 use crate::demo::pb;
 use anyhow::{Result, bail};
 
-const INVALID_ENTITY_HANDLE: u64 = 0xFF_FFFF;
+const INVALID_ENTITY_HANDLE: u32 = 0xFF_FFFF;
 const ENTITY_INDEX_MASK: u32 = 0x3FFF;
 
 pub fn decode_packet_entities(schema: &Schema, classes: &mut EntityClasses, payload: &[u8]) -> Result<Decoded> {
@@ -44,9 +44,17 @@ pub(crate) fn check_fixed(schema: &Schema, class_id: u32, path: &Path, bits: &Bi
 	Ok(())
 }
 
+pub(crate) fn parse_entity_handle(raw: u64) -> Option<(u32, i32)> {
+	let handle = raw as u32;
+	((handle & INVALID_ENTITY_HANDLE) != INVALID_ENTITY_HANDLE).then_some((handle, (handle & ENTITY_INDEX_MASK) as i32))
+}
+
+pub(crate) fn read_entity_handle(bits: &Bits) -> Option<(u32, i32)> {
+	parse_entity_handle(read_varint(bits, 5))
+}
+
 pub(crate) fn read_entity_handle_index(bits: &Bits) -> Option<i32> {
-	let raw = read_varint(bits, 5);
-	(raw != INVALID_ENTITY_HANDLE).then_some((raw as u32 & ENTITY_INDEX_MASK) as i32)
+	read_entity_handle(bits).map(|(_, idx)| idx)
 }
 
 pub fn decode_value(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<Value> {

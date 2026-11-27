@@ -67,6 +67,32 @@ impl Bits {
 		Self::slice(bytes, 0, bit_len)
 	}
 
+	pub fn from_writer(writer: BitWriter) -> Self {
+		let bit_len = writer.bits_written();
+		let byte_len = bit_len.div_ceil(8);
+		let bytes = writer.finish();
+		debug_assert_eq!(bytes.len(), byte_len);
+		let storage = if byte_len <= INLINE_BYTES {
+			let mut buf = [0u8; INLINE_BYTES];
+			buf[..byte_len].copy_from_slice(&bytes);
+			Storage::Inline(buf)
+		} else {
+			Storage::Heap(bytes.into_boxed_slice())
+		};
+		Self {
+			bit_len: u32::try_from(bit_len).expect("bit length exceeds u32"),
+			storage,
+		}
+	}
+
+	pub fn binary_block(bytes: &[u8]) -> Self {
+		let len = u32::try_from(bytes.len()).expect("binary block exceeds u32");
+		let mut writer = BitWriter::with_capacity(5 + bytes.len());
+		writer.write_varint32(len);
+		writer.write_bytes(bytes);
+		Self::from_writer(writer)
+	}
+
 	pub fn slice(data: &[u8], start: usize, end: usize) -> Self {
 		assert!(
 			start <= end && end <= data.len() * 8,
