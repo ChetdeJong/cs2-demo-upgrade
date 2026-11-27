@@ -1,3 +1,5 @@
+pub(crate) mod ag2;
+
 use crate::codec::{Bits, FieldValue, Path};
 use crate::demo::stringtable::TableFormat;
 use anyhow::{Context, Result, ensure};
@@ -10,6 +12,8 @@ const MESH_GROUPS_14089_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 const TARGET_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_target.bin"));
 const REMAP_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_remap.bin"));
 const MESH_GROUPS_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_mesh_groups.bin"));
+const WEAPON_SKELETONS_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_weapon_skeletons.bin"));
+const AG2_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_ag2.bin"));
 
 pub(crate) struct Reference14089 {
 	pub(crate) patch_version: u32,
@@ -25,6 +29,16 @@ pub(crate) struct PackedTable {
 	pub(crate) entries: Vec<(String, Vec<u8>)>,
 }
 
+pub(crate) struct AnimAssetDataDef {
+	pub(crate) format: TableFormat,
+	pub(crate) data_compressed: bool,
+	pub(crate) worldmodel_graph_key: String,
+	pub(crate) worldmodel_graph_version: u32,
+	pub(crate) worldmodel_graph_resources: Vec<String>,
+	pub(crate) character_skeleton_key: String,
+	pub(crate) character_skeleton_data: Vec<u8>,
+}
+
 pub(crate) struct Target14155 {
 	pub(crate) patch_version: u32,
 	pub(crate) build_num: u32,
@@ -32,6 +46,8 @@ pub(crate) struct Target14155 {
 	pub(crate) send_tables: Vec<u8>,
 	pub(crate) class_info: Vec<u8>,
 	pub(crate) anim_task_types: PackedTable,
+	pub(crate) anim_asset_data: AnimAssetDataDef,
+	pub(crate) pawn_static_ag2: Vec<FieldValue>,
 	pub(crate) baseline_defaults: Vec<(String, Vec<FieldValue>)>,
 }
 
@@ -65,6 +81,20 @@ impl<'a> Cursor<'a> {
 		}
 	}
 
+	fn read_u16(&mut self) -> Result<u16> {
+		let bytes = self
+			.data
+			.get(self.pos..self.pos + 2)
+			.context("packed asset truncated")?;
+		self.pos += 2;
+		Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+	}
+
+	fn read_opt_u16(&mut self) -> Result<Option<u16>> {
+		let raw = self.read_u16()?;
+		Ok((raw != u16::MAX).then_some(raw))
+	}
+
 	fn read_u32(&mut self) -> Result<u32> {
 		let bytes = self
 			.data
@@ -81,6 +111,10 @@ impl<'a> Cursor<'a> {
 			.context("packed asset truncated")?;
 		self.pos += 4;
 		Ok(i32::from_le_bytes(bytes.try_into().unwrap()))
+	}
+
+	fn read_f32(&mut self) -> Result<f32> {
+		Ok(f32::from_bits(self.read_u32()?))
 	}
 
 	fn read_u64(&mut self) -> Result<u64> {
@@ -204,30 +238,39 @@ pub(crate) fn phase2_weapons_14089() -> Result<Vec<String>> {
 	load_string_list(PHASE2_WEAPONS_14089_BLOB, "14089_phase2_weapons")
 }
 
-fn load_mesh_groups(blob: &[u8], label: &str) -> Result<Vec<(String, Vec<String>)>> {
+fn load_string_list_map(blob: &[u8], label: &str) -> Result<Vec<(String, Vec<String>)>> {
 	let raw = decompress(blob, label)?;
 	let mut cur = Cursor::new(&raw);
 	let count = cur.read_u32()? as usize;
 	let mut out = Vec::with_capacity(count);
 	for _ in 0..count {
 		let path = cur.read_str()?;
-		let mesh_count = cur.read_u32()? as usize;
-		let mut meshes = Vec::with_capacity(mesh_count);
-		for _ in 0..mesh_count {
-			meshes.push(cur.read_str()?);
+		let item_count = cur.read_u32()? as usize;
+		let mut items = Vec::with_capacity(item_count);
+		for _ in 0..item_count {
+			items.push(cur.read_str()?);
 		}
-		out.push((path, meshes));
+		out.push((path, items));
 	}
 	cur.finish()?;
 	Ok(out)
 }
 
 pub(crate) fn mesh_groups_14089() -> Result<Vec<(String, Vec<String>)>> {
-	load_mesh_groups(MESH_GROUPS_14089_BLOB, "14089_mesh_groups")
+	load_string_list_map(MESH_GROUPS_14089_BLOB, "14089_mesh_groups")
 }
 
 pub(crate) fn mesh_groups_14155() -> Result<Vec<(String, Vec<String>)>> {
-	load_mesh_groups(MESH_GROUPS_14155_BLOB, "14155_mesh_groups")
+	load_string_list_map(MESH_GROUPS_14155_BLOB, "14155_mesh_groups")
+}
+
+pub(crate) fn weapon_skeletons_14155() -> Result<Vec<(String, Vec<String>)>> {
+	load_string_list_map(WEAPON_SKELETONS_14155_BLOB, "14155_weapon_skeletons")
+}
+
+pub(crate) fn ag2_bundle_14155() -> Result<ag2::Ag2Bundle> {
+	let raw = decompress(AG2_14155_BLOB, "14155_ag2")?;
+	ag2::Ag2Bundle::decode(&raw)
 }
 
 pub(crate) fn target_14155() -> Result<Target14155> {
@@ -253,23 +296,32 @@ pub(crate) fn target_14155() -> Result<Target14155> {
 		entries: task_entries,
 	};
 
-	let (_anim_fmt, _anim_compressed) = cur.read_table_header("AnimAssetData")?;
+	let (anim_fmt, anim_compressed) = cur.read_table_header("AnimAssetData")?;
 	let worldmodel_graph_key = cur.read_str()?;
-	let _worldmodel_graph_version = cur.read_u32()?;
+	let worldmodel_graph_version = cur.read_u32()?;
 	let resource_count = cur.read_u32()? as usize;
-	let mut resources = Vec::with_capacity(resource_count);
+	let mut worldmodel_graph_resources = Vec::with_capacity(resource_count);
 	for _ in 0..resource_count {
-		resources.push(cur.read_str()?);
+		worldmodel_graph_resources.push(cur.read_str()?);
 	}
 	let character_skeleton_key = cur.read_str()?;
-	let character_skeleton_data = cur.read_bytes()?;
+	let character_skeleton_data = cur.read_bytes()?.to_vec();
 	ensure!(
 		!worldmodel_graph_key.is_empty()
-			&& !resources.is_empty()
+			&& !worldmodel_graph_resources.is_empty()
 			&& !character_skeleton_key.is_empty()
 			&& !character_skeleton_data.is_empty(),
 		"14155_target AnimAssetData section is incomplete"
 	);
+	let anim_asset_data = AnimAssetDataDef {
+		format: anim_fmt,
+		data_compressed: anim_compressed,
+		worldmodel_graph_key,
+		worldmodel_graph_version,
+		worldmodel_graph_resources,
+		character_skeleton_key,
+		character_skeleton_data,
+	};
 
 	let pawn_static_ag2 = cur.read_field_values()?;
 	ensure!(!pawn_static_ag2.is_empty(), "14155_target pawnStaticAg2 is empty");
@@ -290,6 +342,8 @@ pub(crate) fn target_14155() -> Result<Target14155> {
 		send_tables,
 		class_info,
 		anim_task_types,
+		anim_asset_data,
+		pawn_static_ag2,
 		baseline_defaults,
 	})
 }

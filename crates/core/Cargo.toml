@@ -7,12 +7,12 @@ license.workspace = true
 [features]
 default = ["pack-assets"]
 # Embed data/*.json into the binary; off for tools that generate those files.
-pack-assets = []
+pack-assets = ["dep:libm"]
 
 [dependencies]
 anyhow.workspace = true
 snap.workspace = true
-libm.workspace = true
+libm = { workspace = true, optional = true }
 
 [build-dependencies]
 anyhow.workspace = true

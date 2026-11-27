@@ -1,4 +1,7 @@
-use anyhow::{Context, Result};
+mod build_ag2;
+mod build_ag2_types;
+
+use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
@@ -14,6 +17,11 @@ const MESH_GROUPS_14089: &str = "14089_mesh_groups";
 const TARGET_14155: &str = "14155_target";
 const REMAP_14155: &str = "14155_remap";
 const MESH_GROUPS_14155: &str = "14155_mesh_groups";
+const GRAPHS_14155: &str = "14155_graphs";
+const CLIPS_14155: &str = "14155_clips";
+const BONE_MASKS_14155: &str = "14155_bone_masks";
+const WEAPON_SKELETONS_14155: &str = "14155_weapon_skeletons";
+const AG2_14155: &str = "14155_ag2";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,12 +119,40 @@ fn write_bool(out: &mut Vec<u8>, value: bool) {
 	write_u8(out, u8::from(value));
 }
 
+fn write_u16(out: &mut Vec<u8>, value: u16) {
+	out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_opt_u16(out: &mut Vec<u8>, value: i32, node_count: usize, ctx: &str) -> Result<()> {
+	if value == -1 {
+		write_u16(out, u16::MAX);
+		return Ok(());
+	}
+	write_node_idx(out, value, node_count, ctx)
+}
+
+fn write_node_idx(out: &mut Vec<u8>, value: i32, node_count: usize, ctx: &str) -> Result<()> {
+	let idx = usize::try_from(value).with_context(|| format!("{ctx}: negative node index {value}"))?;
+	ensure!(idx < node_count, "{ctx}: node index {idx} >= {node_count}");
+	write_u16(out, u16::try_from(idx).context("node index exceeds u16")?);
+	Ok(())
+}
+
 fn write_u32(out: &mut Vec<u8>, value: u32) {
 	out.extend_from_slice(&value.to_le_bytes());
 }
 
 fn write_i32(out: &mut Vec<u8>, value: i32) {
 	out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_f32(out: &mut Vec<u8>, value: f32) {
+	ensure_finite(value);
+	out.extend_from_slice(&value.to_bits().to_le_bytes());
+}
+
+fn ensure_finite(value: f32) {
+	assert!(value.is_finite(), "non-finite f32 in packed asset: {value}");
 }
 
 fn write_u64(out: &mut Vec<u8>, value: u64) {
@@ -175,15 +211,15 @@ fn pack_string_list(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
 	write_snappy(out_dir, name, &buf)
 }
 
-fn pack_mesh_groups(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
+fn pack_string_list_map(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
 	let map: BTreeMap<String, Vec<String>> = read_json(data_dir, name)?;
 	let mut buf = Vec::new();
-	write_u32(&mut buf, u32::try_from(map.len()).expect("mesh group map exceeds u32"));
-	for (model_path, meshes) in &map {
-		write_str(&mut buf, model_path);
-		write_u32(&mut buf, u32::try_from(meshes.len()).expect("mesh list exceeds u32"));
-		for mesh in meshes {
-			write_str(&mut buf, mesh);
+	write_u32(&mut buf, u32::try_from(map.len()).expect("string list map exceeds u32"));
+	for (key, items) in &map {
+		write_str(&mut buf, key);
+		write_u32(&mut buf, u32::try_from(items.len()).expect("string list exceeds u32"));
+		for item in items {
+			write_str(&mut buf, item);
 		}
 	}
 	write_snappy(out_dir, name, &buf)
@@ -219,7 +255,7 @@ fn write_field_defaults(out: &mut Vec<u8>, fields: &[FieldDefaultJson], ctx_name
 	Ok(())
 }
 
-fn pack_14155_target(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
+fn pack_14155_target(data_dir: &Path, out_dir: &Path, name: &str) -> Result<Vec<String>> {
 	let json: Target14155Json = read_json(data_dir, name)?;
 	let send_tables = BASE64
 		.decode(&json.send_tables)
@@ -285,7 +321,8 @@ fn pack_14155_target(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> 
 		write_field_defaults(&mut buf, &cls.fields, &format!("baselineDefaults[{}]", cls.class_name))?;
 	}
 
-	write_snappy(out_dir, name, &buf)
+	write_snappy(out_dir, name, &buf)?;
+	Ok(json.anim_asset_data.worldmodel_graph_resources)
 }
 
 fn pack_14155_remap(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
@@ -327,6 +364,8 @@ fn pack_14155_remap(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
 
 fn main() -> Result<()> {
 	println!("cargo:rerun-if-changed=build.rs");
+	println!("cargo:rerun-if-changed=build_ag2.rs");
+	println!("cargo:rerun-if-changed=build_ag2_types.rs");
 	let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR")?);
 	let data_dir = manifest_dir
 		.parent()
@@ -341,10 +380,12 @@ fn main() -> Result<()> {
 	pack_14089_reference(&data_dir, &out_dir, REFERENCE_14089)?;
 	pack_string_list(&data_dir, &out_dir, MANIFEST_14089)?;
 	pack_string_list(&data_dir, &out_dir, PHASE2_WEAPONS_14089)?;
-	pack_mesh_groups(&data_dir, &out_dir, MESH_GROUPS_14089)?;
-	pack_14155_target(&data_dir, &out_dir, TARGET_14155)?;
+	pack_string_list_map(&data_dir, &out_dir, MESH_GROUPS_14089)?;
+	let worldmodel_resources = pack_14155_target(&data_dir, &out_dir, TARGET_14155)?;
 	pack_14155_remap(&data_dir, &out_dir, REMAP_14155)?;
-	pack_mesh_groups(&data_dir, &out_dir, MESH_GROUPS_14155)?;
+	pack_string_list_map(&data_dir, &out_dir, MESH_GROUPS_14155)?;
+	pack_string_list_map(&data_dir, &out_dir, WEAPON_SKELETONS_14155)?;
+	build_ag2::pack_14155_ag2(&data_dir, &out_dir, &worldmodel_resources)?;
 
 	Ok(())
 }
