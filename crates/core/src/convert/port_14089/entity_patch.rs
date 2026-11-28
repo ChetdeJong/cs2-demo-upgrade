@@ -2,10 +2,9 @@ use crate::codec::{Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::port_14089::weapon_anim::WeaponState;
 use crate::convert::schema_map::{FastMap, NamedSchema, PAWN_CLASS_NAME};
-use crate::demo::packet::{self, msg};
-use crate::demo::{Demo, NetMessage, cmd, pb};
+use crate::demo::{NetMessage, pb};
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 const MODEL_STATE_PREFIX: &str = "m_skeletonInstance.m_modelState";
 const BERETTA_BODY_MESHES: u64 = 3;
@@ -125,103 +124,6 @@ impl<'a> NativeExtras<'a> {
 		if copy_ragdoll && let Some((from, to)) = paths.ragdoll_pair {
 			editor.copy_if_present(&from, to);
 		}
-	}
-}
-
-// Tracks source entity creates from the main pass, with lazy forward lookahead only when
-// an animation frame arrives before an entity's first create.
-pub(super) struct EntityCreateHistory<'a, 'd> {
-	src: &'a Demo<'d>,
-	source_schema: &'a Schema,
-	removed_classes: &'a HashSet<u32>,
-	lookahead_classes: EntityClasses,
-	lookahead_next_frame: usize,
-	scanned_to_eof: bool,
-	creates_by_entity: HashMap<i32, Vec<(usize, bool)>>,
-}
-
-impl<'a, 'd> EntityCreateHistory<'a, 'd> {
-	pub(super) fn new(src: &'a Demo<'d>, source_schema: &'a Schema, removed_classes: &'a HashSet<u32>) -> Self {
-		Self {
-			src,
-			source_schema,
-			removed_classes,
-			lookahead_classes: EntityClasses::default(),
-			lookahead_next_frame: 0,
-			scanned_to_eof: false,
-			creates_by_entity: HashMap::new(),
-		}
-	}
-
-	pub(super) fn record_creates(&mut self, frame_idx: usize, entries: &[Entry]) {
-		// Frames already covered by an earlier lookahead were recorded during that scan.
-		if frame_idx < self.lookahead_next_frame {
-			return;
-		}
-		for entry in entries {
-			if let Command::Create { class_id, .. } = entry.command {
-				self.creates_by_entity
-					.entry(entry.index)
-					.or_default()
-					.push((frame_idx, self.removed_classes.contains(&class_id)));
-			}
-		}
-	}
-
-	fn scan_next_packet(&mut self) -> Result<bool> {
-		while let Some(frame) = self.src.frames.get(self.lookahead_next_frame) {
-			self.lookahead_next_frame += 1;
-			if !matches!(frame.cmd, cmd::PACKET | cmd::SIGNON_PACKET) {
-				continue;
-			}
-			for message in packet::messages(frame)?.messages {
-				if message.msg_type != msg::SVC_PACKET_ENTITIES {
-					continue;
-				}
-				let decoded = field_ops::decode_packet_entities(
-					self.source_schema,
-					&mut self.lookahead_classes,
-					&message.payload,
-				)
-				.with_context(|| frame.describe())?;
-				for entry in &decoded.entries {
-					if let Command::Create { class_id, .. } = entry.command {
-						self.creates_by_entity
-							.entry(entry.index)
-							.or_default()
-							.push((frame.index, self.removed_classes.contains(&class_id)));
-					}
-				}
-			}
-			return Ok(true);
-		}
-		self.scanned_to_eof = true;
-		Ok(false)
-	}
-
-	pub(super) fn belongs_to_removed_class(
-		&mut self,
-		entity_index: i32,
-		frame_idx: usize,
-		live_source: &EntityClasses,
-	) -> Result<bool> {
-		if !self.creates_by_entity.contains_key(&entity_index) && !self.scanned_to_eof {
-			// Skip ahead to the main loop's position so packets already decoded are never re-decoded.
-			if self.lookahead_next_frame <= frame_idx {
-				self.lookahead_classes = live_source.clone();
-				self.lookahead_next_frame = frame_idx + 1;
-			}
-			while !self.creates_by_entity.contains_key(&entity_index) && self.scan_next_packet()? {}
-		}
-		let Some(events) = self.creates_by_entity.get(&entity_index) else {
-			return Ok(false);
-		};
-		Ok(events
-			.iter()
-			.rev()
-			.find(|&&(created_at, _)| created_at <= frame_idx)
-			.or_else(|| events.first())
-			.is_some_and(|&(_, is_removed)| is_removed))
 	}
 }
 

@@ -1,8 +1,19 @@
 use crate::demo::packet::field;
 use crate::demo::{cmd, pb};
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
+use std::sync::OnceLock;
 
 pub(crate) type BaselinePair = (Vec<u8>, Vec<u8>);
+
+pub(crate) fn get_or_init_once<T>(
+	cell: &'static OnceLock<Result<T, String>>,
+	init: impl FnOnce() -> Result<T>,
+) -> Result<&'static T> {
+	match cell.get_or_init(|| init().map_err(|e| format!("{e:#}"))) {
+		Ok(value) => Ok(value),
+		Err(msg) => bail!("{msg}"),
+	}
+}
 
 pub(crate) fn is_animation_frame(frame_cmd: u32) -> bool {
 	matches!(frame_cmd, cmd::ANIMATION_DATA | cmd::ANIMATION_HEADER)

@@ -1,23 +1,22 @@
 use super::effects::{self, EffectEmitter, GameEventTracker, PlayerHurtEvent};
 use super::tracker::Ag2Tracker;
-use super::{SCHEMA_RULES, SOURCE_FIRST, SOURCE_LAST, TARGET_PATCH};
+use super::{SCHEMA_RULES, TARGET_PATCH};
 use crate::assets::{self, Remap14155};
 use crate::codec::{self, Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema, Value};
 use crate::convert::Verify;
-use crate::convert::common::{BaselinePair, patch_file_header, patch_server_info};
+use crate::convert::common::{BaselinePair, get_or_init_once, patch_file_header, patch_server_info};
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::manifest::{self, Edit};
-use crate::convert::progress::{self, Progress};
+use crate::convert::pipeline::{Stage, StageAction, StreamFrame};
 use crate::convert::resource::{self, PawnAppearanceTracker};
 use crate::convert::schema_map::{NamedSchema, PAWN_CLASS_NAME, SchemaMapper};
 use crate::convert::string_tables::{
 	self, ANIM_ASSET_DATA_TABLE, ANIM_TASK_TYPES_TABLE, BaselineDecision, BaselineRewriter, ReferenceTable,
 };
 use crate::demo::packet::{self, field, msg};
-use crate::demo::{self, Demo, DemoWriter, Frame, NetMessage, cmd, netmsg, pb};
+use crate::demo::{Demo, NetMessage, cmd, netmsg, pb};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Seek, Write};
 use std::sync::OnceLock;
 
 pub(super) const MOVED_MODEL_PREFIX: &str = "characters/models/";
@@ -43,7 +42,6 @@ pub(super) fn manifest_field_for(msg_type: u32) -> Option<u32> {
 #[derive(Default, Debug)]
 pub struct Report {
 	pub frames: usize,
-	pub bytes_out: u64,
 	pub entities_removed: u64,
 	pub fields_copied: u64,
 	pub fields_requantised: u64,
@@ -57,7 +55,7 @@ pub struct Report {
 	pub flinches_triggered: u64,
 }
 
-pub(super) struct TargetBundle {
+pub(crate) struct TargetBundle {
 	pub(super) build_num: u32,
 	pub(super) max_classes: u32,
 	pub(super) send_tables: Vec<u8>,
@@ -112,12 +110,9 @@ fn build_anim_asset_data(
 }
 
 impl TargetBundle {
-	pub(super) fn get() -> Result<&'static Self> {
+	pub(crate) fn get() -> Result<&'static Self> {
 		static TARGET: OnceLock<Result<TargetBundle, String>> = OnceLock::new();
-		match TARGET.get_or_init(|| Self::load().map_err(|e| format!("{e:#}"))) {
-			Ok(bundle) => Ok(bundle),
-			Err(msg) => anyhow::bail!("{msg}"),
-		}
+		get_or_init_once(&TARGET, Self::load)
 	}
 
 	fn load() -> Result<Self> {
@@ -217,7 +212,7 @@ fn find_last_sign_on_create(src: &Demo<'_>) -> Result<Option<(usize, usize)>> {
 	Ok(last)
 }
 
-struct Port14155<'a> {
+pub(crate) struct Port14155<'a> {
 	target: &'a TargetBundle,
 	source_schema: &'a Schema,
 	mapper: SchemaMapper<'a>,
@@ -244,7 +239,7 @@ struct Port14155<'a> {
 }
 
 impl<'a> Port14155<'a> {
-	fn new(
+	pub(crate) fn new(
 		target: &'a TargetBundle,
 		source_schema: &'a Schema,
 		source_named: &'a NamedSchema,
@@ -289,10 +284,7 @@ impl<'a> Port14155<'a> {
 			server_infos_patched: 0,
 			send_tables_replaced: 0,
 			class_infos_replaced: 0,
-			report: Report {
-				frames: src.frames.len(),
-				..Default::default()
-			},
+			report: Report::default(),
 		})
 	}
 
@@ -581,15 +573,17 @@ impl<'a> Port14155<'a> {
 		string_tables::rewrite_snapshot(bytes, true, &refs, |k, v| self.convert_baseline_entry(k, v, false))
 	}
 
-	fn port_packet_frame(&mut self, frame: &Frame<'_>) -> Result<Vec<u8>> {
-		let is_full_packet = frame.cmd == cmd::FULL_PACKET;
-		let mut data = frame.data()?.into_owned();
+	fn port_packet_frame(&mut self, frame: &mut StreamFrame<'_>) -> Result<Vec<u8>> {
+		let frame_cmd = frame.cmd();
+		let frame_index = frame.index();
+		let is_full_packet = frame_cmd == cmd::FULL_PACKET;
+		let mut data = frame.take_or_decompress()?;
 		if is_full_packet && let Some(snapshot_bytes) = pb::get_bytes(&data, field::FULL_PACKET_STRING_TABLE)? {
 			let patched = self.rewrite_snapshot(snapshot_bytes)?;
 			data = pb::set_bytes(&data, field::FULL_PACKET_STRING_TABLE, &patched)?.0;
 		}
 
-		let mut stream = netmsg::split(packet::stream(frame.cmd, &data)?)?;
+		let mut stream = netmsg::split(packet::stream(frame_cmd, &data)?)?;
 		if !is_full_packet && let Some(tick_msg) = stream.messages.iter().find(|m| m.msg_type == msg::NET_TICK) {
 			self.server_tick = pb::get_varint(&tick_msg.payload, field::NET_TICK_TICK)?.unwrap_or(0) as u32;
 		}
@@ -637,7 +631,7 @@ impl<'a> Port14155<'a> {
 		}
 
 		if let Some((signon_frame, after_idx)) = self.last_sign_on_create
-			&& signon_frame == frame.index
+			&& signon_frame == frame_index
 		{
 			let refs = [&self.target.anim_task_types, &self.target.anim_asset_data];
 			if self
@@ -648,7 +642,7 @@ impl<'a> Port14155<'a> {
 			}
 		}
 
-		if !is_full_packet && frame.cmd == cmd::PACKET && !extra_msgs.is_empty() {
+		if !is_full_packet && frame_cmd == cmd::PACKET && !extra_msgs.is_empty() {
 			effects::splice_before_net_tick(&mut stream.messages, extra_msgs);
 			stream_changed = true;
 		}
@@ -657,7 +651,7 @@ impl<'a> Port14155<'a> {
 			self.source_classes = live_source;
 		}
 		if stream_changed {
-			data = packet::with_stream(frame.cmd, &data, &netmsg::join(&stream))?;
+			data = packet::with_stream(frame_cmd, &data, &netmsg::join(&stream))?;
 		}
 		Ok(data)
 	}
@@ -816,7 +810,7 @@ impl<'a> Port14155<'a> {
 		Ok(patched)
 	}
 
-	fn finish(mut self, bytes_out: u64) -> Result<Report> {
+	pub(crate) fn finish(mut self) -> Result<Report> {
 		ensure!(
 			self.headers_patched == 1,
 			"expected one DEM_FileHeader, patched {}",
@@ -835,7 +829,6 @@ impl<'a> Port14155<'a> {
 			self.baselines.has_table(ANIM_ASSET_DATA_TABLE),
 			"no create for string table {ANIM_ASSET_DATA_TABLE}"
 		);
-		self.report.bytes_out = bytes_out;
 		self.report.fields_copied = self.mapper.stats.fields_copied;
 		self.report.fields_requantised = self.mapper.stats.fields_requantised;
 		self.report.fields_dropped = self.mapper.stats.fields_dropped;
@@ -845,61 +838,31 @@ impl<'a> Port14155<'a> {
 	}
 }
 
-pub fn run<W: Write + Seek>(
-	src: &Demo<'_>,
-	out: W,
-	verify: Verify,
-	on_progress: &mut dyn FnMut(Progress),
-) -> Result<(W, Report)> {
-	let patch_from = demo::patch_version(src)?;
-	ensure!(
-		(SOURCE_FIRST..=SOURCE_LAST).contains(&patch_from),
-		"demo has patch version {}: {} port only takes {}..={}",
-		demo::format_patch(patch_from),
-		demo::format_patch(TARGET_PATCH as i32),
-		demo::format_patch(SOURCE_FIRST),
-		demo::format_patch(SOURCE_LAST)
-	);
-
-	let target = TargetBundle::get()?;
-	let source_schema = Schema::from_demo(src)?;
-	let source_named = NamedSchema::from_schema(&source_schema)?;
-	let total_frames = src.frames.len();
-	let mut port = Port14155::new(target, &source_schema, &source_named, src, verify)?;
-	let mut writer = DemoWriter::new(out, src.file_info_offset, src.spawn_groups_offset)?;
-
-	for frame in &src.frames {
-		progress::emit(on_progress, "port14155", frame.index, total_frames);
-		let ctx = || frame.describe();
-		let rewritten = match frame.cmd {
+impl Stage for Port14155<'_> {
+	fn process(&mut self, frame: &mut StreamFrame<'_>) -> Result<StageAction> {
+		self.report.frames += 1;
+		match frame.cmd() {
 			// 14141 (AG1) stored baked skeleton poses in DEM_AnimationHeader/DEM_AnimationData;
 			// 14155 (AG2) replaces them with m_SerializePoseRecipeAG2* entity fields, so drop these frames.
-			cmd::ANIMATION_HEADER | cmd::ANIMATION_DATA => continue,
-			cmd::FILE_HEADER => Some(port.patch_file_header(&frame.data()?).with_context(ctx)?),
+			cmd::ANIMATION_HEADER | cmd::ANIMATION_DATA => Ok(StageAction::Drop),
+			cmd::FILE_HEADER => Ok(StageAction::Replace(self.patch_file_header(&frame.data()?)?)),
 			cmd::SEND_TABLES => {
-				port.send_tables_replaced += 1;
-				Some(target.send_tables.clone())
+				self.send_tables_replaced += 1;
+				Ok(StageAction::Replace(self.target.send_tables.clone()))
 			}
 			cmd::CLASS_INFO => {
-				port.class_infos_replaced += 1;
-				Some(target.class_info.clone())
+				self.class_infos_replaced += 1;
+				Ok(StageAction::Replace(self.target.class_info.clone()))
 			}
-			cmd::STRING_TABLES => Some(port.rewrite_snapshot(&frame.data()?).with_context(ctx)?),
-			cmd::SPAWN_GROUPS => port.rewrite_spawn_groups(&frame.data()?).with_context(ctx)?,
+			cmd::STRING_TABLES => Ok(StageAction::Replace(self.rewrite_snapshot(&frame.data()?)?)),
+			cmd::SPAWN_GROUPS => match self.rewrite_spawn_groups(&frame.data()?)? {
+				Some(bytes) => Ok(StageAction::Replace(bytes)),
+				None => Ok(StageAction::Pass),
+			},
 			cmd::PACKET | cmd::SIGNON_PACKET | cmd::FULL_PACKET => {
-				Some(port.port_packet_frame(frame).with_context(ctx)?)
+				Ok(StageAction::Replace(self.port_packet_frame(frame)?))
 			}
-			_ => None,
-		};
-		match rewritten {
-			Some(payload) => writer.write(Some(frame), frame.cmd, frame.compressed, frame.tick, &payload)?,
-			None => writer.copy(frame)?,
+			_ => Ok(StageAction::Pass),
 		}
 	}
-
-	progress::emit(on_progress, "port14155", total_frames, total_frames);
-	writer.write_tail(src.tail)?;
-	let (out, bytes_out) = writer.finish()?;
-	let report = port.finish(bytes_out)?;
-	Ok((out, report))
 }

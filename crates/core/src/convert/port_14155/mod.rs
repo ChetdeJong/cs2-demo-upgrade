@@ -26,7 +26,9 @@ use crate::convert::schema_map::{PAWN_CLASS_NAME, SchemaRules};
 #[cfg(feature = "pack-assets")]
 pub use check::check_output;
 #[cfg(feature = "pack-assets")]
-pub use port::{Report, run};
+pub use port::Report;
+#[cfg(feature = "pack-assets")]
+pub(crate) use port::{Port14155, TargetBundle};
 
 #[cfg(feature = "pack-assets")]
 pub(super) const FL_ONGROUND: u32 = 1;
