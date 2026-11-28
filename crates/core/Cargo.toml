@@ -8,6 +8,8 @@ license.workspace = true
 default = ["pack-assets"]
 # Embed data/*.json into the binary; off for tools that generate those files.
 pack-assets = ["dep:libm"]
+# Per-step wall-clock timing breakdown (zero overhead when disabled).
+bench-timings = []
 
 [dependencies]
 anyhow.workspace = true

@@ -1,10 +1,11 @@
 use crate::assets;
 use crate::codec::{self, Bits, Command, EntityClasses, FieldValue, Path, Schema};
+use crate::convert::bench::{StageTimings, Timer};
 use crate::convert::common::get_or_init_once;
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::pipeline::{Stage, StageAction, StreamFrame};
 use crate::convert::resource;
-use crate::convert::schema_map::{FastMap, NamedSchema};
+use crate::convert::schema_map::NamedSchema;
 use crate::convert::string_tables::{BaselineEvent, BaselineObserver};
 use crate::demo::packet::{self, field, msg};
 use crate::demo::{NetMessage, cmd, netmsg, pb};
@@ -39,23 +40,38 @@ fn phase2_to_plain_map() -> Result<&'static HashMap<u64, u64>> {
 
 struct ModelFieldCache<'a> {
 	named: &'a NamedSchema,
-	cache: FastMap<(u32, Path), bool>,
+	// Dense cache indexed by `class_id`: `None` = uncomputed, `Some(path_opt)` = resolved `m_hModel` path.
+	#[allow(clippy::option_option)]
+	by_class: Vec<Option<Option<Path>>>,
 }
 
 impl<'a> ModelFieldCache<'a> {
-	fn new(named: &'a NamedSchema) -> Self {
+	fn new(named: &'a NamedSchema, class_count: usize) -> Self {
 		Self {
 			named,
-			cache: FastMap::default(),
+			by_class: vec![None; class_count],
 		}
 	}
 
+	#[inline]
+	fn model_path(&mut self, class_id: u32) -> Option<Path> {
+		let idx = class_id as usize;
+		if idx >= self.by_class.len() {
+			self.by_class.resize(idx + 1, None);
+		}
+		if let Some(cached) = self.by_class[idx] {
+			return cached;
+		}
+		let path = self.named.find_path(
+			class_id,
+			&["CBodyComponent", "m_skeletonInstance.m_modelState/m_hModel"],
+		);
+		self.by_class[idx] = Some(path);
+		path
+	}
+
 	fn is_model(&mut self, class_id: u32, path: &Path) -> bool {
-		let named = self.named;
-		*self
-			.cache
-			.entry((class_id, *path))
-			.or_insert_with(|| named.describe_path(class_id, path).ends_with("m_modelState/m_hModel"))
+		self.model_path(class_id) == Some(*path)
 	}
 }
 
@@ -126,7 +142,7 @@ impl<'a> Port14130<'a> {
 	pub(crate) fn new(schema: &'a Schema, named: &'a NamedSchema) -> Result<Self> {
 		Ok(Self {
 			schema,
-			models: ModelFieldCache::new(named),
+			models: ModelFieldCache::new(named, schema.classes.len()),
 			phase2_to_plain: phase2_to_plain_map()?,
 			inherited: InheritedModels::default(),
 			live_classes: EntityClasses::default(),
@@ -143,11 +159,19 @@ impl<'a> Port14130<'a> {
 		Ok(patched)
 	}
 
-	fn port_packet_frame(&mut self, frame: &StreamFrame<'_>) -> Result<Option<Vec<u8>>> {
+	fn port_packet_frame(
+		&mut self,
+		frame: &mut StreamFrame<'_>,
+		timings: &mut StageTimings,
+	) -> Result<Option<Vec<u8>>> {
 		let frame_cmd = frame.cmd();
 		let is_full_packet = frame_cmd == cmd::FULL_PACKET;
+		let t_dec = Timer::start();
 		let data = frame.data()?;
-		let mut stream = netmsg::split(packet::stream(frame_cmd, &data)?)?;
+		timings.add_decompress(t_dec);
+		let t_split = Timer::start();
+		let mut stream = netmsg::split(packet::stream(frame_cmd, data)?)?;
+		timings.add_packet_split(t_split);
 		let mut changed = false;
 
 		for message in &mut stream.messages {
@@ -165,7 +189,7 @@ impl<'a> Port14130<'a> {
 					changed = true;
 				}
 				msg::SVC_PACKET_ENTITIES => {
-					if let Some(patched) = self.port_entity_message(message, is_full_packet)? {
+					if let Some(patched) = self.port_entity_message(message, is_full_packet, timings)? {
 						message.payload = patched.into();
 						changed = true;
 					}
@@ -175,24 +199,33 @@ impl<'a> Port14130<'a> {
 		}
 
 		if changed {
-			Ok(Some(packet::with_stream(frame_cmd, &data, &netmsg::join(&stream))?))
+			let t_join = Timer::start();
+			let out = packet::with_stream(frame_cmd, data, &netmsg::join(&stream))?;
+			timings.add_packet_join(t_join);
+			Ok(Some(out))
 		} else {
 			Ok(None)
 		}
 	}
 
-	fn port_entity_message(&mut self, message: &NetMessage, is_full_packet: bool) -> Result<Option<Vec<u8>>> {
-		let has_pvs =
-			pb::get_varint(&message.payload, field::PACKET_ENTITIES_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
-
+	fn port_entity_message(
+		&mut self,
+		message: &NetMessage,
+		is_full_packet: bool,
+		timings: &mut StageTimings,
+	) -> Result<Option<Vec<u8>>> {
 		// Checkpoints decode against live entity classes without mutating them.
 		let mut state = if is_full_packet {
 			self.live_classes.clone()
 		} else {
 			std::mem::take(&mut self.live_classes)
 		};
-		let mut decoded = field_ops::decode_packet_entities(self.schema, &mut state, &message.payload)?;
+		let t_edec = Timer::start();
+		let (mut decoded, has_pvs) =
+			field_ops::decode_packet_entities_with_pvs(self.schema, &mut state, &message.payload)?;
+		timings.add_entity_decode(t_edec);
 
+		let t_map = Timer::start();
 		let mut touched = false;
 		for entry in &mut decoded.entries {
 			let (class_id, fields, is_create) = match &mut entry.command {
@@ -207,15 +240,17 @@ impl<'a> Port14130<'a> {
 				_ => continue,
 			};
 
+			let Some(model_path) = self.models.model_path(class_id) else {
+				continue;
+			};
 			let mut has_model = false;
-			for fv in fields.iter_mut() {
-				if self.models.is_model(class_id, &fv.path) {
-					has_model = true;
-					if let Some(&plain_id) = self.phase2_to_plain.get(&field_ops::read_resource_id(&fv.value)) {
-						fv.value = Bits::varint(plain_id);
-						touched = true;
-						self.report.models_replaced += 1;
-					}
+			if let Ok(idx) = fields.binary_search_by(|f| f.path.as_slice().cmp(model_path.as_slice())) {
+				has_model = true;
+				let fv = &mut fields[idx];
+				if let Some(&plain_id) = self.phase2_to_plain.get(&field_ops::read_resource_id(&fv.value)) {
+					fv.value = Bits::varint(plain_id);
+					touched = true;
+					self.report.models_replaced += 1;
 				}
 			}
 			if is_create
@@ -231,10 +266,12 @@ impl<'a> Port14130<'a> {
 		if !is_full_packet {
 			self.live_classes = state;
 		}
+		timings.add_schema_map(t_map);
 		if !touched {
 			return Ok(None);
 		}
 
+		let t_eenc = Timer::start();
 		let (encoded, field_bits) = codec::encode_message_entities(
 			self.schema,
 			&message.payload,
@@ -259,6 +296,7 @@ impl<'a> Port14130<'a> {
 			"svc_PacketEntities has {} serialized_entities fields",
 			edits[1].replaced
 		);
+		timings.add_entity_encode(t_eenc);
 		Ok(Some(patched))
 	}
 
@@ -274,13 +312,13 @@ impl<'a> Port14130<'a> {
 }
 
 impl Stage for Port14130<'_> {
-	fn process(&mut self, frame: &mut StreamFrame<'_>) -> Result<StageAction> {
+	fn process(&mut self, frame: &mut StreamFrame<'_>, timings: &mut StageTimings) -> Result<StageAction> {
 		self.report.frames += 1;
 		let frame_cmd = frame.cmd();
 		if frame_cmd == cmd::FILE_HEADER {
-			Ok(StageAction::Replace(self.patch_file_header(&frame.data()?)?))
+			Ok(StageAction::Replace(self.patch_file_header(frame.data()?)?))
 		} else if packet::carries_messages(frame_cmd) {
-			match self.port_packet_frame(frame)? {
+			match self.port_packet_frame(frame, timings)? {
 				Some(bytes) => Ok(StageAction::Replace(bytes)),
 				None => Ok(StageAction::Pass),
 			}

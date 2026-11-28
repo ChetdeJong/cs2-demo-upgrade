@@ -65,6 +65,7 @@ struct EntitySlot {
 #[derive(Clone, Default, Debug)]
 pub struct EntityClasses {
 	slots: Vec<Option<EntitySlot>>,
+	out_of_pvs_count: usize,
 }
 
 impl EntityClasses {
@@ -82,18 +83,27 @@ impl EntityClasses {
 		if slot >= self.slots.len() {
 			self.slots.resize(slot + 1, None);
 		}
+		if matches!(self.slots[slot], Some(prev) if !prev.in_pvs) {
+			self.out_of_pvs_count -= 1;
+		}
 		self.slots[slot] = Some(EntitySlot { class_id, in_pvs: true });
 		Ok(())
 	}
 
 	pub fn leave(&mut self, index: i32) {
-		if let Some(Some(slot)) = usize::try_from(index).ok().and_then(|idx| self.slots.get_mut(idx)) {
+		if let Some(Some(slot)) = usize::try_from(index).ok().and_then(|idx| self.slots.get_mut(idx))
+			&& slot.in_pvs
+		{
 			slot.in_pvs = false;
+			self.out_of_pvs_count += 1;
 		}
 	}
 
 	pub fn remove(&mut self, index: i32) {
 		if let Some(slot) = usize::try_from(index).ok().and_then(|idx| self.slots.get_mut(idx)) {
+			if matches!(*slot, Some(prev) if !prev.in_pvs) {
+				self.out_of_pvs_count -= 1;
+			}
 			*slot = None;
 		}
 	}
@@ -105,15 +115,16 @@ impl EntityClasses {
 			.filter_map(|(idx, slot)| slot.map(|entry| (idx as i32, entry.class_id)))
 	}
 
-	pub fn out_of_pvs_entities(&self) -> Vec<i32> {
-		self.slots
-			.iter()
-			.enumerate()
-			.filter_map(|(idx, slot)| matches!(slot, Some(entry) if !entry.in_pvs).then_some(idx as i32))
-			.collect()
+	#[inline]
+	pub fn has_out_of_pvs(&self) -> bool {
+		self.out_of_pvs_count > 0
 	}
 
+	#[inline]
 	pub fn is_out_of_pvs(&self, index: i32) -> bool {
+		if self.out_of_pvs_count == 0 {
+			return false;
+		}
 		usize::try_from(index)
 			.ok()
 			.and_then(|idx| self.slots.get(idx).copied().flatten())
@@ -140,14 +151,14 @@ impl EntityClasses {
 }
 
 // Drop updates synthesized for entities that have left PVS; the client would apply them to the next entity in frame.
-pub fn drop_out_of_pvs_updates(entries: &mut Vec<Entry>, out_of_pvs: &[i32]) -> usize {
-	if out_of_pvs.is_empty() {
+pub fn drop_out_of_pvs_updates(entries: &mut Vec<Entry>, classes: &EntityClasses) -> usize {
+	if !classes.has_out_of_pvs() {
 		return 0;
 	}
 	let before = entries.len();
 	entries.retain(|entry| {
 		!(matches!(entry.command, Command::Update { .. } | Command::UpdateNoFields { .. })
-			&& out_of_pvs.binary_search(&entry.index).is_ok())
+			&& classes.is_out_of_pvs(entry.index))
 	});
 	before - entries.len()
 }

@@ -93,6 +93,7 @@ impl Bits {
 		Self::from_writer(writer)
 	}
 
+	#[inline]
 	pub fn slice(data: &[u8], start: usize, end: usize) -> Self {
 		assert!(
 			start <= end && end <= data.len() * 8,
@@ -100,7 +101,25 @@ impl Bits {
 		);
 		let bit_len = end - start;
 		let byte_len = bit_len.div_ceil(8);
-		let storage = if byte_len <= INLINE_BYTES {
+		let storage = if bit_len == 0 {
+			Storage::Inline([0u8; INLINE_BYTES])
+		} else if bit_len <= 56 {
+			let byte = start >> 3;
+			let shift = start & 7;
+			let word = match data.get(byte..byte + 8) {
+				Some(s) => u64::from_le_bytes(s.try_into().unwrap()),
+				None => {
+					let mut tmp = [0u8; 8];
+					let rest = &data[byte..];
+					tmp[..rest.len()].copy_from_slice(rest);
+					u64::from_le_bytes(tmp)
+				}
+			};
+			let val = (word >> shift) & ((1u64 << bit_len) - 1);
+			let mut buf = [0u8; INLINE_BYTES];
+			buf[..8].copy_from_slice(&val.to_le_bytes());
+			Storage::Inline(buf)
+		} else if byte_len <= INLINE_BYTES {
 			let mut buf = [0u8; INLINE_BYTES];
 			let mut reader = BitReader::new(data);
 			reader.seek(start);

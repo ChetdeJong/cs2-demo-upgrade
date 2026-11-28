@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Upgrade older CS2 demos to 1.41.5.5"
 
+[features]
+bench-timings = ["cs2-demo-upgrade-core/bench-timings"]
+
 [dependencies]
 cs2-demo-upgrade-core = { workspace = true, features = ["pack-assets"] }
 anyhow.workspace = true

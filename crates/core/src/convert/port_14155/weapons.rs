@@ -5,7 +5,6 @@ use crate::codec::{Bits, FieldValue, Path, Schema, Value};
 use crate::convert::field_ops;
 use crate::convert::schema_map::NamedSchema;
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
 
 pub(super) const TICK_RATE_HZ: f32 = 64.0;
 
@@ -694,15 +693,19 @@ impl WeaponState {
 	}
 }
 
+#[allow(clippy::option_option)]
 pub(super) fn weapon_paths_for<'m>(
-	cache: &'m mut BTreeMap<u32, Option<WeaponPaths>>,
+	cache: &'m mut Vec<Option<Option<WeaponPaths>>>,
 	schema: &Schema,
 	named: &NamedSchema,
 	class_id: u32,
 ) -> Result<Option<&'m WeaponPaths>> {
-	if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(class_id) {
-		let resolved = WeaponPaths::resolve_opt(schema, named, class_id)?;
-		e.insert(resolved);
+	let idx = class_id as usize;
+	if idx >= cache.len() {
+		cache.resize(idx + 1, None);
 	}
-	Ok(cache.get(&class_id).and_then(Option::as_ref))
+	if cache[idx].is_none() {
+		cache[idx] = Some(WeaponPaths::resolve_opt(schema, named, class_id)?);
+	}
+	Ok(cache[idx].as_ref().and_then(Option::as_ref))
 }

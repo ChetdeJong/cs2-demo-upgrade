@@ -52,8 +52,24 @@ struct Cli {
 	#[arg(long)]
 	verify: bool,
 
+	/// Worker threads to use (default: auto, up to 10; pass 1 for single-threaded)
+	#[arg(short = 'j', long, value_name = "N")]
+	threads: Option<std::num::NonZeroUsize>,
+
 	#[arg(short = 'v', long)]
 	verbose: bool,
+}
+
+fn resolve_threads(requested: Option<std::num::NonZeroUsize>) -> usize {
+	requested.map_or_else(
+		|| {
+			std::thread::available_parallelism()
+				.map(std::num::NonZeroUsize::get)
+				.unwrap_or(1)
+				.min(10)
+		},
+		std::num::NonZeroUsize::get,
+	)
 }
 
 #[derive(Debug, Subcommand)]
@@ -166,16 +182,28 @@ fn collect_report_lines(report: &UpgradeReport) -> (Vec<String>, Vec<String>) {
 	(verbose_lines, warnings)
 }
 
-fn convert_one(input_path: &Path, out_path: &Path, verify: Verify, verbose: bool) -> Result<()> {
+fn convert_one(
+	input_path: &Path,
+	out_path: &Path,
+	verify: Verify,
+	threads: usize,
+	verbose: bool,
+	show_progress: bool,
+) -> Result<String> {
+	use std::fmt::Write as _;
+
 	let map = map_file(input_path)?;
 	let demo = Demo::parse(&map).with_context(|| format!("parse {}", input_path.display()))?;
 
 	let total_start = Instant::now();
 	let (partial, file) = PartialFile::create(out_path)?;
-	let writer = BufWriter::new(file);
+	let writer = BufWriter::with_capacity(256 * 1024, file);
 
 	let mut progress_open = false;
 	let mut on_progress = |p: Progress| {
+		if !show_progress {
+			return;
+		}
 		eprint!("\r{}: {}/{} frames", p.stage, p.done, p.total);
 		if p.done == p.total {
 			eprintln!();
@@ -185,7 +213,7 @@ fn convert_one(input_path: &Path, out_path: &Path, verify: Verify, verbose: bool
 		}
 	};
 
-	let result = convert::upgrade(&demo, writer, verify, &mut on_progress);
+	let result = convert::upgrade(&demo, writer, verify, threads, &mut on_progress);
 	if progress_open {
 		eprintln!();
 	}
@@ -217,34 +245,87 @@ fn convert_one(input_path: &Path, out_path: &Path, verify: Verify, verbose: bool
 	partial.commit()?;
 	let total_elapsed = total_start.elapsed();
 
-	println!("Converted: {}", out_path.display());
-	println!(
+	let mut out = String::new();
+	let _ = writeln!(out, "Converted: {}", out_path.display());
+	let _ = writeln!(
+		out,
 		"Patch {} -> {}; Size {:.2} -> {:.2} MiB",
 		demo::format_patch(report.patch_from),
 		demo::format_patch(report.patch_to as i32),
 		map.len() as f64 / (1024.0 * 1024.0),
 		report.bytes_out as f64 / (1024.0 * 1024.0)
 	);
-	println!("Time total: {:.2}s", total_elapsed.as_secs_f64());
+	let _ = writeln!(out, "Time total: {:.2}s", total_elapsed.as_secs_f64());
 
 	let (verbose_lines, warnings) = collect_report_lines(&report);
 	if verbose {
 		for line in &verbose_lines {
-			println!("{line}");
+			let _ = writeln!(out, "{line}");
 		}
 		match verify_elapsed {
-			Some(elapsed) => println!(
-				"timing: convert {:.2}s, verify {:.2}s",
-				convert_elapsed.as_secs_f64(),
-				elapsed.as_secs_f64()
-			),
-			None => println!("timing: convert {:.2}s", convert_elapsed.as_secs_f64()),
+			Some(elapsed) => {
+				let _ = writeln!(
+					out,
+					"timing: convert {:.2}s, verify {:.2}s",
+					convert_elapsed.as_secs_f64(),
+					elapsed.as_secs_f64()
+				);
+			}
+			None => {
+				let _ = writeln!(out, "timing: convert {:.2}s", convert_elapsed.as_secs_f64());
+			}
 		}
 	}
+	#[cfg(feature = "bench-timings")]
+	format_bench_timings(&mut out, &report.timings, verify_elapsed);
 	for warning in &warnings {
-		println!("warning: {warning}");
+		let _ = writeln!(out, "warning: {warning}");
 	}
-	Ok(())
+	Ok(out)
+}
+
+#[cfg(feature = "bench-timings")]
+fn format_bench_timings(
+	out: &mut String,
+	timings: &convert::BenchTimings,
+	verify_elapsed: Option<std::time::Duration>,
+) {
+	use std::fmt::Write as _;
+
+	let ms = |ns: u64| ns as f64 / 1_000_000.0;
+	let tot = timings.totals();
+	let _ = writeln!(out, "bench-timings (ms):");
+	let _ = writeln!(
+		out,
+		"  setup  : {:7.1}ms | compress {:6.1}ms | write {:6.1}ms | upgrade_total {:7.1}ms{}",
+		ms(timings.setup_ns),
+		ms(timings.compress_ns),
+		ms(timings.disk_write_ns),
+		ms(timings.total_ns),
+		verify_elapsed.map_or_else(String::new, |d| format!(" | verify {:6.1}ms", d.as_secs_f64() * 1000.0)),
+	);
+	let mut push_stage = |name: &str, s: &convert::StageTimings| {
+		if s.total_ns == 0 {
+			return;
+		}
+		let _ = writeln!(
+			out,
+			"  {name:7}: total {:7.1}ms | decomp {:6.1} | split {:6.1} | edec {:6.1} | map {:6.1} | ag2 {:6.1} | rec {:6.1} | eenc {:6.1} | join {:6.1}",
+			ms(s.total_ns),
+			ms(s.decompress_ns),
+			ms(s.packet_split_ns),
+			ms(s.entity_decode_ns),
+			ms(s.schema_map_ns),
+			ms(s.ag2_eval_ns),
+			ms(s.recipe_encode_ns),
+			ms(s.entity_encode_ns),
+			ms(s.packet_join_ns),
+		);
+	};
+	push_stage("14089", &timings.stage_14089);
+	push_stage("14130", &timings.stage_14130);
+	push_stage("14155", &timings.stage_14155);
+	push_stage("sum", &tot);
 }
 
 fn run_single(input_path: &Path, cli: &Cli) -> Result<()> {
@@ -262,8 +343,11 @@ fn run_single(input_path: &Path, cli: &Cli) -> Result<()> {
 	}
 
 	let verify = if cli.verify { Verify::On } else { Verify::Off };
+	let threads = resolve_threads(cli.threads);
 	println!("{}", input_path.display());
-	convert_one(input_path, &out_path, verify, cli.verbose)
+	let summary = convert_one(input_path, &out_path, verify, threads, cli.verbose, true)?;
+	print!("{summary}");
+	Ok(())
 }
 
 fn run_batch(input_dir: &Path, cli: &Cli) -> Result<()> {
@@ -305,20 +389,74 @@ fn run_batch(input_dir: &Path, cli: &Cli) -> Result<()> {
 	}
 
 	let verify = if cli.verify { Verify::On } else { Verify::Off };
+	let threads = resolve_threads(cli.threads);
 	let batch_start = Instant::now();
 	let to_run = jobs.len();
 	let mut succeeded = 0usize;
 	let mut failed = 0usize;
 
-	for (i, job) in jobs.iter().enumerate() {
-		println!("[{}/{}] {}", i + 1, to_run, job.input.display());
-		match convert_one(&job.input, &job.output, verify, cli.verbose) {
-			Ok(()) => succeeded += 1,
-			Err(err) => {
-				eprintln!("error: {}: {err:#}", job.input.display());
-				failed += 1;
+	// Cap concurrent demos at 4 to keep mmap + heap RSS bounded while dividing the thread budget.
+	let batch_workers = if to_run > 1 && threads > 1 {
+		threads.min(to_run).min(4)
+	} else {
+		1
+	};
+
+	if batch_workers == 1 {
+		for (i, job) in jobs.iter().enumerate() {
+			println!("[{}/{}] {}", i + 1, to_run, job.input.display());
+			match convert_one(&job.input, &job.output, verify, threads, cli.verbose, true) {
+				Ok(summary) => {
+					print!("{summary}");
+					succeeded += 1;
+				}
+				Err(err) => {
+					eprintln!("error: {}: {err:#}", job.input.display());
+					failed += 1;
+				}
 			}
 		}
+	} else {
+		use std::sync::Mutex;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		let per_demo_threads = (threads / batch_workers).max(1);
+		let next_idx = AtomicUsize::new(0);
+		let done_count = AtomicUsize::new(0);
+		let out_lock = Mutex::new(());
+		let ok_count = AtomicUsize::new(0);
+		let err_count = AtomicUsize::new(0);
+
+		std::thread::scope(|scope| {
+			for _ in 0..batch_workers {
+				scope.spawn(|| {
+					loop {
+						let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+						if idx >= to_run {
+							break;
+						}
+						let job = &jobs[idx];
+						let res = convert_one(&job.input, &job.output, verify, per_demo_threads, cli.verbose, false);
+						let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+						let _guard = out_lock.lock().unwrap();
+						match res {
+							Ok(summary) => {
+								ok_count.fetch_add(1, Ordering::Relaxed);
+								println!("[{finished}/{to_run}] {}", job.input.display());
+								print!("{summary}");
+							}
+							Err(err) => {
+								err_count.fetch_add(1, Ordering::Relaxed);
+								eprintln!("[{finished}/{to_run}] error: {}: {err:#}", job.input.display());
+							}
+						}
+					}
+				});
+			}
+		});
+
+		succeeded = ok_count.load(Ordering::Relaxed);
+		failed = err_count.load(Ordering::Relaxed);
 	}
 
 	println!(

@@ -13,6 +13,8 @@ mod effects;
 #[cfg(feature = "pack-assets")]
 mod inputs;
 #[cfg(feature = "pack-assets")]
+mod pawn;
+#[cfg(feature = "pack-assets")]
 mod port;
 #[cfg(feature = "pack-assets")]
 mod recipe;
@@ -20,6 +22,8 @@ mod recipe;
 mod tracker;
 #[cfg(feature = "pack-assets")]
 mod weapons;
+#[cfg(all(feature = "pack-assets", not(target_arch = "wasm32")))]
+mod window;
 
 use crate::convert::schema_map::{PAWN_CLASS_NAME, SchemaRules};
 
@@ -29,6 +33,8 @@ pub use check::check_output;
 pub use port::Report;
 #[cfg(feature = "pack-assets")]
 pub(crate) use port::{Port14155, TargetBundle};
+#[cfg(all(feature = "pack-assets", not(target_arch = "wasm32")))]
+pub(crate) use window::{Windowed14155, WriterItem, WriterTimings, run_writer_batch};
 
 #[cfg(feature = "pack-assets")]
 pub(super) const FL_ONGROUND: u32 = 1;

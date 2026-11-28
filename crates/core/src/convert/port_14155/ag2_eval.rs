@@ -1,4 +1,4 @@
-use super::ag2_compile::{NO_POSE, PoseArena, PoseOp, compile_recipe};
+use super::ag2_compile::{EventSpan, NO_POSE, PoseArena, PoseOp, compile_recipe};
 use super::ag2_expr::apply_easing;
 use super::ag2_symbols::{Ag2Inputs, Ag2Output, Ag2Symbols, FiredParticle};
 use super::recipe::{AimCsParams, BlendKind, BoneMaskDag};
@@ -40,7 +40,7 @@ struct EvalPose {
 	pub(super) is_looping: bool,
 	avg_linear_velocity: f32,
 	pub(super) sync: Option<SyncSnapshot>,
-	events: Vec<SymbolId>,
+	events: EventSpan,
 	layer_weight: Option<f32>,
 	layer_bone_mask: Option<BoneMaskDag>,
 }
@@ -54,7 +54,7 @@ impl EvalPose {
 			is_looping: false,
 			avg_linear_velocity: 0.0,
 			sync: None,
-			events: Vec::new(),
+			events: EventSpan::default(),
 			layer_weight: None,
 			layer_bone_mask: None,
 		}
@@ -228,6 +228,7 @@ impl Ag2Instance {
 
 		self.arena.ops.clear();
 		self.arena.particles.clear();
+		self.arena.events.clear();
 		let env = EvalEnv {
 			bundle,
 			syms,
@@ -301,10 +302,12 @@ impl<'a> EvalEnv<'a> {
 			sync_pos: None,
 		};
 		let pose = self.eval_pose(rt, graph_idx, root_node_idx, mods, depth + 1)?;
-		let g = rt.ensure_graph(self.bundle, graph_idx, self.epoch);
+		let event_slice = rt.arena.event_slice(pose.events);
+		let node_count = self.bundle.graphs[graph_idx].nodes.len();
+		let g = rt.graphs[graph_idx].get_or_insert_with(|| GraphRuntime::new(node_count));
 		g.last_step_epoch = self.epoch;
 		g.prev_graph_events.clear();
-		g.prev_graph_events.extend_from_slice(&pose.events);
+		g.prev_graph_events.extend_from_slice(event_slice);
 		Ok(pose)
 	}
 
@@ -359,7 +362,7 @@ impl<'a> EvalEnv<'a> {
 					is_looping: false,
 					avg_linear_velocity: clip_def.avg_linear_velocity,
 					sync: None,
-					events: Vec::new(),
+					events: EventSpan::default(),
 					layer_weight: None,
 					layer_bone_mask: None,
 				})
@@ -491,14 +494,14 @@ impl<'a> EvalEnv<'a> {
 					let w_u8 = quantize_u8(w);
 					if w_u8 == 0 || layer_pose.op == NO_POSE {
 						if !layer.ignore_events {
-							extend_unique(&mut acc.events, &layer_pose.events);
+							acc.events = rt.arena.merge_event_spans(acc.events, layer_pose.events);
 						}
 						continue;
 					}
 					if acc.op == NO_POSE {
 						let mut next = layer_pose;
 						if !layer.ignore_events {
-							extend_unique(&mut acc.events, &next.events);
+							acc.events = rt.arena.merge_event_spans(acc.events, next.events);
 						}
 						next.events = acc.events;
 						acc = next;
@@ -522,7 +525,7 @@ impl<'a> EvalEnv<'a> {
 						mask,
 					});
 					if !layer.ignore_events {
-						extend_unique(&mut acc.events, &layer_pose.events);
+						acc.events = rt.arena.merge_event_spans(acc.events, layer_pose.events);
 					}
 				}
 				Ok(acc)
@@ -557,7 +560,12 @@ impl<'a> EvalEnv<'a> {
 				let is_knife = cat == self.syms.weapon_category_knife || self.syms.is_knife_type(wtype);
 				let mode = if wtype == self.syms.weapon_molotov {
 					2
-				} else if is_knife || flashed > 0.0 || child_pose.events.contains(&self.syms.wpn_disable_hand_ik) {
+				} else if is_knife
+					|| flashed > 0.0
+					|| rt
+						.arena
+						.event_contains(child_pose.events, self.syms.wpn_disable_hand_ik)
+				{
 					0
 				} else {
 					1
@@ -599,11 +607,16 @@ impl<'a> EvalEnv<'a> {
 				let crouch = self.eval_float(rt, graph_idx, *crouch_weight, mods.exiting, depth + 1)?;
 
 				let is_knife = cat_sym == self.syms.weapon_category_knife || self.syms.is_knife_type(type_sym);
-				let disable_hand_ik =
-					child_pose.events.contains(&self.syms.wpn_disable_hand_ik) || is_knife || defusing;
+				let disable_hand_ik = rt
+					.arena
+					.event_contains(child_pose.events, self.syms.wpn_disable_hand_ik)
+					|| is_knife
+					|| defusing;
 				let hand_ik_target = if disable_hand_ik { 0.0 } else { 1.0 };
 
-				let action_ending = child_pose.events.contains(&self.syms.wpn_ik_action_ending);
+				let action_ending = rt
+					.arena
+					.event_contains(child_pose.events, self.syms.wpn_ik_action_ending);
 				let is_idle_action = action_sym == self.syms.empty || action_sym == self.syms.action_idle;
 				let action_target = if is_idle_action || action_ending { 0.0 } else { 1.0 };
 				let action_dur = if action_sym == self.syms.action_c4_plant {
@@ -767,8 +780,7 @@ impl<'a> EvalEnv<'a> {
 			(prev_time / dur).clamp(0.0, 1.0)
 		};
 
-		let mut events = Vec::new();
-		extend_unique(&mut events, graph_events);
+		let mut events = rt.arena.push_events_unique(EventSpan::default(), graph_events);
 		for ev in &clip_def.id_events {
 			let active = if ev.duration > 0.0 {
 				let end = ev.start + ev.duration;
@@ -781,7 +793,7 @@ impl<'a> EvalEnv<'a> {
 				event_crossed(prev_norm, time_norm, ev.start, started_or_reset, wrapped)
 			};
 			if active {
-				extend_unique(&mut events, &[ev.id]);
+				events = rt.arena.push_events_unique(events, &[ev.id]);
 			}
 		}
 
@@ -1035,8 +1047,7 @@ impl<'a> EvalEnv<'a> {
 				mask: None,
 			}),
 		};
-		let mut events = p0.events;
-		extend_unique(&mut events, &p1.events);
+		let events = rt.arena.merge_event_spans(p0.events, p1.events);
 		let dominant = if w < 0.5 { p0.sync } else { p1.sync };
 		Ok(EvalPose {
 			op,
@@ -1163,7 +1174,7 @@ impl<'a> EvalEnv<'a> {
 					weight: blend_w,
 					mask: None,
 				});
-				extend_unique(&mut acc.events, &pose.events);
+				acc.events = rt.arena.merge_event_spans(acc.events, pose.events);
 			}
 			if w > dom_w {
 				dom_w = w;
@@ -1275,15 +1286,15 @@ impl<'a> EvalEnv<'a> {
 				let src_snap = rt.graphs[graph_idx]
 					.as_ref()
 					.and_then(|g| g.state_ref(src_node))
-					.cloned();
+					.map(|st| (st.duration, st.elapsed_time, st.time_norm, st.is_looping, st.sync));
 
 				// Flag 4 = ClampDuration: clamp transition duration to remaining time of non-looping source state.
 				if (*transition_options_flags & 4) != 0
-					&& let Some(ref snap) = src_snap
-					&& snap.duration > 0.0
-					&& !snap.is_looping
+					&& let Some((snap_dur, snap_elapsed, _, snap_loop, _)) = src_snap
+					&& snap_dur > 0.0
+					&& !snap_loop
 				{
-					dur = dur.min((snap.duration - snap.elapsed_time).max(0.0));
+					dur = dur.min((snap_dur - snap_elapsed).max(0.0));
 				}
 
 				let sync_id_override = match target_sync_id {
@@ -1297,24 +1308,24 @@ impl<'a> EvalEnv<'a> {
 
 				// Flags 40 (8|32) = MatchSyncEventIndex, 88 (8|16|64) = MatchSourceTime | MatchSyncEventID.
 				entered_start_offset = if (*transition_options_flags & 8) != 0
-					&& let Some(ref snap) = src_snap
+					&& let Some((_, _, snap_time_norm, _, snap_sync)) = src_snap
 				{
 					if (*transition_options_flags & 16) != 0 {
 						let sync_id =
-							sync_id_override.unwrap_or_else(|| snap.sync.map_or(self.syms.empty, |s| s.sync_id));
+							sync_id_override.unwrap_or_else(|| snap_sync.map_or(self.syms.empty, |s| s.sync_id));
 						StartOffset::MatchTimeOrSyncId {
-							time_norm: snap.time_norm,
-							progress: snap.sync.map_or(0.0, |s| s.progress),
+							time_norm: snap_time_norm,
+							progress: snap_sync.map_or(0.0, |s| s.progress),
 							sync_id,
 						}
-					} else if let Some(s) = snap.sync {
+					} else if let Some(s) = snap_sync {
 						StartOffset::MatchSyncIndex {
 							sync_idx: s.sync_idx,
 							progress: s.progress,
 							target_sync_id: sync_id_override,
 						}
 					} else {
-						StartOffset::Normalized(snap.time_norm)
+						StartOffset::Normalized(snap_time_norm)
 					}
 				} else if time_off > 0.0 {
 					StartOffset::Normalized(time_off)
@@ -1371,9 +1382,9 @@ impl<'a> EvalEnv<'a> {
 				let from_pose = self.eval_state_with_entry(rt, graph_idx, from_node, from_mods, false, depth + 1)?;
 				if let NodeDef::State { exit_events, .. } = &self.bundle.graphs[graph_idx].nodes[usize::from(from_node)]
 				{
-					extend_unique(&mut to_pose.events, exit_events);
+					to_pose.events = rt.arena.push_events_unique(to_pose.events, exit_events);
 				}
-				extend_unique(&mut to_pose.events, &from_pose.events);
+				to_pose.events = rt.arena.merge_event_spans(to_pose.events, from_pose.events);
 
 				let from_off = self.is_off_state(graph_idx, from_node) || from_pose.op == NO_POSE;
 				let to_off = self.is_off_state(graph_idx, target_node) || to_pose.op == NO_POSE;
@@ -1493,12 +1504,12 @@ impl<'a> EvalEnv<'a> {
 			pose.time_norm * pose.duration
 		};
 
-		let mut events = Vec::new();
+		let mut events = EventSpan::default();
 		if fresh {
-			extend_unique(&mut events, entry_events);
+			events = rt.arena.push_events_unique(events, entry_events);
 		}
-		extend_unique(&mut events, execute_events);
-		extend_unique(&mut events, &pose.events);
+		events = rt.arena.push_events_unique(events, execute_events);
+		events = rt.arena.merge_event_spans(events, pose.events);
 
 		for tev in timed_elapsed_events {
 			let matched = match tev.operator {
@@ -1506,7 +1517,7 @@ impl<'a> EvalEnv<'a> {
 				TimedEventOp::GreaterThanEqual => state_elapsed >= tev.time_seconds,
 			};
 			if matched {
-				extend_unique(&mut events, &[tev.id]);
+				events = rt.arena.push_events_unique(events, &[tev.id]);
 			}
 		}
 		let cycle_elapsed = if pose.duration > 0.0 {
@@ -1521,7 +1532,7 @@ impl<'a> EvalEnv<'a> {
 				TimedEventOp::GreaterThanEqual => remaining >= tev.time_seconds,
 			};
 			if matched {
-				extend_unique(&mut events, &[tev.id]);
+				events = rt.arena.push_events_unique(events, &[tev.id]);
 			}
 		}
 
@@ -1544,7 +1555,9 @@ impl<'a> EvalEnv<'a> {
 			}
 		};
 
-		let g = rt.ensure_graph(self.bundle, graph_idx, self.epoch);
+		let event_slice = rt.arena.event_slice(events);
+		let node_count = self.bundle.graphs[graph_idx].nodes.len();
+		let g = rt.graphs[graph_idx].get_or_insert_with(|| GraphRuntime::new(node_count));
 		let NodeRuntime::State(st) = g.node_mut(node_idx, || NodeRuntime::State(StateRuntime::default())) else {
 			unreachable!();
 		};
@@ -1555,7 +1568,8 @@ impl<'a> EvalEnv<'a> {
 		st.time_norm = pose.time_norm;
 		st.is_looping = pose.is_looping;
 		st.sync = pose.sync;
-		st.active_events.clone_from(&events);
+		st.active_events.clear();
+		st.active_events.extend_from_slice(event_slice);
 
 		pose.events = events;
 		pose.layer_weight = Some(lw);
@@ -1566,14 +1580,6 @@ impl<'a> EvalEnv<'a> {
 
 pub(super) fn quantize_u8(v: f32) -> u8 {
 	libm::roundf(v.clamp(0.0, 1.0) * 255.0) as u8
-}
-
-fn extend_unique(dst: &mut Vec<SymbolId>, src: &[SymbolId]) {
-	for &sym in src {
-		if !dst.contains(&sym) {
-			dst.push(sym);
-		}
-	}
 }
 
 fn blend_masks_bounded(a: &BoneMaskDag, b: &BoneMaskDag, weight: u8) -> BoneMaskDag {

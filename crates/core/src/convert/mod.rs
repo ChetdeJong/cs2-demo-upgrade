@@ -1,10 +1,14 @@
 #[cfg(feature = "pack-assets")]
+pub(crate) mod bench;
+#[cfg(feature = "pack-assets")]
 pub(crate) mod common;
 pub mod field_ops;
 #[cfg(feature = "pack-assets")]
 pub(crate) mod manifest;
 #[cfg(feature = "pack-assets")]
 mod pipeline;
+#[cfg(all(feature = "pack-assets", not(target_arch = "wasm32")))]
+pub(crate) mod pool;
 #[cfg(feature = "pack-assets")]
 pub mod port_14089;
 #[cfg(feature = "pack-assets")]
@@ -17,6 +21,8 @@ pub(crate) mod resource;
 pub mod schema_map;
 pub mod string_tables;
 
+#[cfg(all(feature = "pack-assets", feature = "bench-timings"))]
+pub use bench::{BenchTimings, StageTimings};
 #[cfg(feature = "pack-assets")]
 pub use pipeline::{UpgradeReport, upgrade};
 #[cfg(feature = "pack-assets")]

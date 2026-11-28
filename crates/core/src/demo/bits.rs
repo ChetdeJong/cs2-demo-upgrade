@@ -168,6 +168,24 @@ impl BitWriter {
 	}
 
 	#[inline]
+	pub fn clear(&mut self) {
+		self.buf.clear();
+		self.acc = 0;
+		self.held = 0;
+	}
+
+	#[inline]
+	pub fn finish_slice(&mut self) -> &[u8] {
+		let tail = self.held.div_ceil(8) as usize;
+		if tail > 0 {
+			self.buf.extend_from_slice(&self.acc.to_le_bytes()[..tail]);
+			self.acc = 0;
+			self.held = 0;
+		}
+		&self.buf
+	}
+
+	#[inline]
 	pub fn write_bits(&mut self, value: u32, n: u32) {
 		debug_assert!(n <= 32);
 		self.acc |= (u64::from(value) & ((1u64 << n) - 1)) << self.held;

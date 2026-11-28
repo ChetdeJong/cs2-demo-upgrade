@@ -36,12 +36,46 @@ enum BoneMaskNode {
 	Blend { a: u8, b: u8, weight: u8 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct BoneMaskDag {
-	nodes: Vec<BoneMaskNode>,
+#[derive(Clone, Debug)]
+enum MaskStorage {
+	Single(BoneMaskNode),
+	Heap(Box<[BoneMaskNode]>),
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct BoneMaskDag {
+	storage: MaskStorage,
+}
+
+impl PartialEq for BoneMaskDag {
+	fn eq(&self, other: &Self) -> bool {
+		self.as_slice() == other.as_slice()
+	}
+}
+
+impl Eq for BoneMaskDag {}
+
 impl BoneMaskDag {
+	#[inline]
+	fn as_slice(&self) -> &[BoneMaskNode] {
+		match &self.storage {
+			MaskStorage::Single(node) => std::slice::from_ref(node),
+			MaskStorage::Heap(nodes) => nodes,
+		}
+	}
+
+	fn from_slice(src: &[BoneMaskNode]) -> Self {
+		if src.len() == 1 {
+			Self {
+				storage: MaskStorage::Single(src[0]),
+			}
+		} else {
+			Self {
+				storage: MaskStorage::Heap(src.to_vec().into_boxed_slice()),
+			}
+		}
+	}
+
 	fn from_nodes(nodes: Vec<BoneMaskNode>) -> Result<Self> {
 		ensure!(
 			(1..=MAX_BONE_MASK_NODES).contains(&nodes.len()),
@@ -62,22 +96,24 @@ impl BoneMaskDag {
 				}
 			}
 		}
-		Ok(Self { nodes })
+		Ok(Self::from_slice(&nodes))
 	}
 
+	#[inline]
 	pub(super) fn named(mask_id: u8) -> Result<Self> {
 		ensure!(
 			mask_id <= MAX_BONE_MASK_ID,
 			"bone mask id {mask_id} exceeds {MAX_BONE_MASK_ID}"
 		);
 		Ok(Self {
-			nodes: vec![BoneMaskNode::NamedMask(mask_id)],
+			storage: MaskStorage::Single(BoneMaskNode::NamedMask(mask_id)),
 		})
 	}
 
+	#[inline]
 	pub(super) fn constant(value: u8) -> Self {
 		Self {
-			nodes: vec![BoneMaskNode::Constant(value)],
+			storage: MaskStorage::Single(BoneMaskNode::Constant(value)),
 		}
 	}
 
@@ -89,30 +125,35 @@ impl BoneMaskDag {
 			return Ok(b.clone());
 		}
 
-		let mut out = Vec::with_capacity((a.nodes.len() + b.nodes.len() + 1).min(MAX_BONE_MASK_NODES));
-		let root_a = push_tree_subdag(&mut out, &a.nodes)?;
-		let root_b = push_tree_subdag(&mut out, &b.nodes)?;
+		let a_nodes = a.as_slice();
+		let b_nodes = b.as_slice();
+		let mut out = [BoneMaskNode::Constant(0); MAX_BONE_MASK_NODES];
+		let mut out_len = 0usize;
+		let root_a = push_tree_subdag(&mut out, &mut out_len, a_nodes)?;
+		let root_b = push_tree_subdag(&mut out, &mut out_len, b_nodes)?;
 		ensure!(
-			out.len() < MAX_BONE_MASK_NODES,
+			out_len < MAX_BONE_MASK_NODES,
 			"bone mask DAG exceeds {MAX_BONE_MASK_NODES} nodes"
 		);
-		out.push(BoneMaskNode::Blend {
+		out[out_len] = BoneMaskNode::Blend {
 			a: root_a,
 			b: root_b,
 			weight,
-		});
-		Ok(Self { nodes: out })
+		};
+		out_len += 1;
+		Ok(Self::from_slice(&out[..out_len]))
 	}
 
 	fn encode(&self, writer: &mut BitWriter) -> Result<()> {
-		let m = self.nodes.len();
+		let nodes = self.as_slice();
+		let m = nodes.len();
 		ensure!(
 			(1..=MAX_BONE_MASK_NODES).contains(&m),
 			"bone mask node count {m} out of range 1..={MAX_BONE_MASK_NODES}"
 		);
 		let mk = bit_width(m);
 		writer.write_bits(m as u32, 5);
-		for (idx, &node) in self.nodes.iter().enumerate() {
+		for (idx, &node) in nodes.iter().enumerate() {
 			match node {
 				BoneMaskNode::NamedMask(id) => {
 					ensure!(id <= MAX_BONE_MASK_ID, "bone mask id {id} exceeds {MAX_BONE_MASK_ID}");
@@ -141,7 +182,11 @@ impl BoneMaskDag {
 
 // CS2's `CNmBoneMaskTaskList::GenerateBoneMask()` blends `b` into `a`'s buffer in place,
 // so every mask node must be consumed at most once (strict tree, no shared DAG refs).
-fn push_tree_subdag(out: &mut Vec<BoneMaskNode>, src: &[BoneMaskNode]) -> Result<u8> {
+fn push_tree_subdag(
+	out: &mut [BoneMaskNode; MAX_BONE_MASK_NODES],
+	out_len: &mut usize,
+	src: &[BoneMaskNode],
+) -> Result<u8> {
 	ensure!(
 		(1..=MAX_BONE_MASK_NODES).contains(&src.len()),
 		"bone mask node count {} out of range",
@@ -174,11 +219,12 @@ fn push_tree_subdag(out: &mut Vec<BoneMaskNode>, src: &[BoneMaskNode]) -> Result
 			}
 		};
 		ensure!(
-			out.len() < MAX_BONE_MASK_NODES,
+			*out_len < MAX_BONE_MASK_NODES,
 			"bone mask DAG exceeds {MAX_BONE_MASK_NODES} nodes"
 		);
-		let pos = out.len();
-		out.push(resolved);
+		let pos = *out_len;
+		out[pos] = resolved;
+		*out_len += 1;
 		remap[idx] = pos as u8;
 	}
 	Ok(remap[src.len() - 1])
@@ -281,19 +327,27 @@ pub(super) struct PoseRecipe {
 	pub(super) tasks: Vec<PoseTask>,
 }
 
+#[derive(Default)]
+pub(super) struct RecipeScratch {
+	topo: BitWriter,
+	dyn_w: BitWriter,
+}
+
 impl PoseRecipe {
-	pub(super) fn encode(&self, server_tick: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+	pub(super) fn encode_into(&self, server_tick: u32, scratch: &mut RecipeScratch) -> Result<()> {
 		let n = self.tasks.len();
 		ensure!(
 			(1..=MAX_RECIPE_TASKS).contains(&n),
 			"pose recipe task count {n} out of range 1..={MAX_RECIPE_TASKS}"
 		);
 		let k = bit_width(n);
-		let mut topo = BitWriter::with_capacity(2 + n * 2);
+		let topo = &mut scratch.topo;
+		topo.clear();
 		topo.write_bits(k, 4);
 		topo.write_bits(n as u32, k);
 
-		let mut dyn_w = BitWriter::with_capacity(4 + n * 8);
+		let dyn_w = &mut scratch.dyn_w;
+		dyn_w.clear();
 		dyn_w.write_bits(server_tick, 32);
 
 		for (task_idx, task) in self.tasks.iter().enumerate() {
@@ -336,7 +390,7 @@ impl PoseRecipe {
 						None => dyn_w.write_bit(false),
 						Some(dag) => {
 							dyn_w.write_bit(true);
-							dag.encode(&mut dyn_w)?;
+							dag.encode(dyn_w)?;
 						}
 					}
 				}
@@ -356,7 +410,7 @@ impl PoseRecipe {
 			}
 		}
 
-		Ok((topo.finish(), dyn_w.finish()))
+		Ok(())
 	}
 }
 
@@ -595,6 +649,11 @@ impl Default for PawnRecipeSlots {
 }
 
 impl PawnRecipeSlots {
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(super) fn has_live(&self) -> bool {
+		!self.slots.is_empty() || !self.sent_dyn.is_empty() || self.sent_version != 0
+	}
+
 	fn reset(&mut self) {
 		self.slots.clear();
 		self.last_used = [0; MAX_RECIPE_SLOTS];
@@ -604,15 +663,15 @@ impl PawnRecipeSlots {
 		self.sent_dyn.clear();
 	}
 
-	fn alloc_slot(&mut self, topo_bytes: Vec<u8>) -> (u8, bool) {
+	fn alloc_slot(&mut self, topo_bytes: &[u8]) -> (u8, bool) {
 		self.use_seq += 1;
-		if let Some(idx) = self.slots.iter().position(|s| *s == topo_bytes) {
+		if let Some(idx) = self.slots.iter().position(|s| s.as_slice() == topo_bytes) {
 			self.last_used[idx] = self.use_seq;
 			return (idx as u8, false);
 		}
 		if self.slots.len() < MAX_RECIPE_SLOTS {
 			let idx = self.slots.len();
-			self.slots.push(topo_bytes);
+			self.slots.push(topo_bytes.to_vec());
 			self.last_used[idx] = self.use_seq;
 			return (idx as u8, true);
 		}
@@ -621,7 +680,8 @@ impl PawnRecipeSlots {
 			.filter(|&i| i != active)
 			.min_by_key(|&i| self.last_used[i])
 			.unwrap();
-		self.slots[idx] = topo_bytes;
+		self.slots[idx].clear();
+		self.slots[idx].extend_from_slice(topo_bytes);
 		self.last_used[idx] = self.use_seq;
 		(idx as u8, true)
 	}
@@ -632,6 +692,7 @@ impl PawnRecipeSlots {
 		recipe: &PoseRecipe,
 		server_tick: u32,
 		is_create: bool,
+		scratch: &mut RecipeScratch,
 		out: &mut Vec<FieldValue>,
 	) -> Result<()> {
 		if is_create {
@@ -643,7 +704,9 @@ impl PawnRecipeSlots {
 			});
 			self.sent_version = 2;
 		}
-		let (topo_bytes, dyn_bytes) = recipe.encode(server_tick)?;
+		recipe.encode_into(server_tick, scratch)?;
+		let topo_bytes = scratch.topo.finish_slice();
+		let dyn_bytes = scratch.dyn_w.finish_slice();
 		let prev_slots_len = self.slots.len();
 		let (slot, slot_written) = self.alloc_slot(topo_bytes);
 
@@ -681,7 +744,8 @@ impl PawnRecipeSlots {
 				});
 			}
 		}
-		self.sent_dyn = dyn_bytes;
+		self.sent_dyn.clear();
+		self.sent_dyn.extend_from_slice(dyn_bytes);
 		Ok(())
 	}
 

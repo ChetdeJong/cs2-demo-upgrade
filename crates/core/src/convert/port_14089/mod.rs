@@ -5,6 +5,7 @@ mod weapon_anim;
 use crate::assets::{self, Reference14089};
 use crate::codec::{self, Command, EntityClasses, Entry, Schema};
 use crate::convert::Verify;
+use crate::convert::bench::{StageTimings, Timer};
 use crate::convert::common::{BaselinePair, get_or_init_once, patch_file_header, patch_server_info};
 use crate::convert::field_ops;
 use crate::convert::manifest;
@@ -237,16 +238,20 @@ impl<'a> Port14089<'a> {
 		string_tables::rewrite_snapshot(bytes, false, &[], |k, v| self.convert_baseline_entry(k, v, false))
 	}
 
-	fn port_packet_frame(&mut self, frame: &mut StreamFrame<'_>) -> Result<Vec<u8>> {
+	fn port_packet_frame(&mut self, frame: &mut StreamFrame<'_>, timings: &mut StageTimings) -> Result<Vec<u8>> {
 		let frame_cmd = frame.cmd();
 		let is_full_packet = frame_cmd == cmd::FULL_PACKET;
+		let t_dec = Timer::start();
 		let mut data = frame.take_or_decompress()?;
+		timings.add_decompress(t_dec);
 		if is_full_packet && let Some(snapshot_bytes) = pb::get_bytes(&data, field::FULL_PACKET_STRING_TABLE)? {
 			let patched = self.rewrite_snapshot(snapshot_bytes)?;
 			data = pb::set_bytes(&data, field::FULL_PACKET_STRING_TABLE, &patched)?.0;
 		}
 
+		let t_split = Timer::start();
 		let mut stream = netmsg::split(packet::stream(frame_cmd, &data)?)?;
+		timings.add_packet_split(t_split);
 		if let Some(tick_msg) = stream.messages.iter().find(|m| m.msg_type == msg::NET_TICK) {
 			self.server_tick = pb::get_varint(&tick_msg.payload, field::NET_TICK_TICK)?.unwrap_or(0) as u32;
 		}
@@ -272,7 +277,7 @@ impl<'a> Port14089<'a> {
 					result?
 				}
 				msg::SVC_PACKET_ENTITIES => {
-					Some(self.port_entity_message(message, is_full_packet, &mut live_source)?)
+					Some(self.port_entity_message(message, is_full_packet, &mut live_source, timings)?)
 				}
 				_ => patch_silenced_shot(message)?,
 			};
@@ -286,7 +291,9 @@ impl<'a> Port14089<'a> {
 			self.source_classes = live_source;
 		}
 		if stream_changed {
+			let t_join = Timer::start();
 			data = packet::with_stream(frame_cmd, &data, &netmsg::join(&stream))?;
+			timings.add_packet_join(t_join);
 		}
 		Ok(data)
 	}
@@ -296,12 +303,15 @@ impl<'a> Port14089<'a> {
 		message: &NetMessage,
 		is_full_packet: bool,
 		live_source: &mut EntityClasses,
+		timings: &mut StageTimings,
 	) -> Result<Vec<u8>> {
-		let has_pvs =
-			pb::get_varint(&message.payload, field::PACKET_ENTITIES_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
 		let before_classes = live_source.clone();
-		let decoded = field_ops::decode_packet_entities(self.source_schema, live_source, &message.payload)?;
+		let t_edec = Timer::start();
+		let (decoded, has_pvs) =
+			field_ops::decode_packet_entities_with_pvs(self.source_schema, live_source, &message.payload)?;
+		timings.add_entity_decode(t_edec);
 
+		let t_map = Timer::start();
 		// 1. Drop entries belonging to classes removed in 14089.
 		let kept: Vec<Entry> = decoded
 			.entries
@@ -331,46 +341,28 @@ impl<'a> Port14089<'a> {
 			self.pawn_velocity.observe_packet(&kept, self.server_tick)?
 		};
 
-		// 3. Map kept entity fields onto the 14089 schema and apply per-entity fixups.
-		let mut converted = Vec::with_capacity(kept.len());
-		for entry in &kept {
-			let command = match &entry.command {
-				Command::Create {
-					class_id,
-					serial,
-					unknown,
-					fields,
-				} => {
-					let (new_class, mut mapped) = self.mapper.map_fields(*class_id, fields)?;
+		// 3. Map kept entity fields onto the 14089 schema and apply per-entity fixups in place.
+		let mut converted = kept;
+		for entry in &mut converted {
+			match &mut entry.command {
+				Command::Create { class_id, fields, .. } => {
+					let new_class = self.mapper.map_fields_in_place(*class_id, fields)?;
+					*class_id = new_class;
 					self.pawn_appearance
-						.apply_to_entity(entry.index, new_class, &mut mapped, true, is_full_packet)?;
-					self.native_extras.apply_to_entity(new_class, &mut mapped);
-					Command::Create {
-						class_id: new_class,
-						serial: *serial,
-						unknown: *unknown,
-						fields: mapped,
-					}
+						.apply_to_entity(entry.index, new_class, fields, true, is_full_packet)?;
+					self.native_extras.apply_to_entity(new_class, fields);
 				}
-				Command::Update { pvs_high_bit, fields } => {
+				Command::Update { fields, .. } => {
 					let old_class = live_source
 						.get(entry.index)
 						.with_context(|| format!("update of unknown entity {}", entry.index))?;
-					let (new_class, mut mapped) = self.mapper.map_fields(old_class, fields)?;
+					let new_class = self.mapper.map_fields_in_place(old_class, fields)?;
 					self.pawn_appearance
-						.apply_to_entity(entry.index, new_class, &mut mapped, false, is_full_packet)?;
-					self.native_extras.apply_to_entity(new_class, &mut mapped);
-					Command::Update {
-						pvs_high_bit: *pvs_high_bit,
-						fields: mapped,
-					}
+						.apply_to_entity(entry.index, new_class, fields, false, is_full_packet)?;
+					self.native_extras.apply_to_entity(new_class, fields);
 				}
-				other => other.clone(),
-			};
-			converted.push(Entry {
-				index: entry.index,
-				command,
-			});
+				_ => {}
+			}
 		}
 
 		// 4. Inject synthesized weapon animation states and pawn velocities.
@@ -383,7 +375,7 @@ impl<'a> Port14089<'a> {
 
 		// 5. Drop synthesized updates targeting entities currently outside PVS.
 		if !is_full_packet {
-			codec::drop_out_of_pvs_updates(&mut converted, &self.output_classes.out_of_pvs_entities());
+			codec::drop_out_of_pvs_updates(&mut converted, &self.output_classes);
 		}
 
 		// 6. Validate output invariants against live target classes.
@@ -399,8 +391,10 @@ impl<'a> Port14089<'a> {
 		if !is_full_packet {
 			self.output_classes = live_output;
 		}
+		timings.add_schema_map(t_map);
 
 		// 7. Re-encode under the 14089 schema (with `Verify::On`, full decode-back runs post-write via `check_output`).
+		let t_eenc = Timer::start();
 		let (encoded, field_bits) = codec::encode_message_entities(
 			&self.target.schema,
 			&message.payload,
@@ -431,6 +425,7 @@ impl<'a> Port14089<'a> {
 		if edits[2].replaced == 0 && entry_count > 0 {
 			pb::write_varint_field(&mut patched, field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64);
 		}
+		timings.add_entity_encode(t_eenc);
 		Ok(patched)
 	}
 
@@ -455,11 +450,11 @@ impl<'a> Port14089<'a> {
 }
 
 impl Stage for Port14089<'_> {
-	fn process(&mut self, frame: &mut StreamFrame<'_>) -> Result<StageAction> {
+	fn process(&mut self, frame: &mut StreamFrame<'_>, timings: &mut StageTimings) -> Result<StageAction> {
 		self.report.frames += 1;
 		match frame.cmd() {
 			cmd::ANIMATION_HEADER | cmd::ANIMATION_DATA => Ok(StageAction::Drop),
-			cmd::FILE_HEADER => Ok(StageAction::Replace(self.patch_file_header(&frame.data()?)?)),
+			cmd::FILE_HEADER => Ok(StageAction::Replace(self.patch_file_header(frame.data()?)?)),
 			cmd::SEND_TABLES => {
 				self.send_tables_replaced += 1;
 				Ok(StageAction::Replace(self.target.reference.send_tables.clone()))
@@ -468,9 +463,9 @@ impl Stage for Port14089<'_> {
 				self.class_infos_replaced += 1;
 				Ok(StageAction::Replace(self.target.reference.class_info.clone()))
 			}
-			cmd::STRING_TABLES => Ok(StageAction::Replace(self.rewrite_snapshot(&frame.data()?)?)),
+			cmd::STRING_TABLES => Ok(StageAction::Replace(self.rewrite_snapshot(frame.data()?)?)),
 			cmd::PACKET | cmd::SIGNON_PACKET | cmd::FULL_PACKET => {
-				Ok(StageAction::Replace(self.port_packet_frame(frame)?))
+				Ok(StageAction::Replace(self.port_packet_frame(frame, timings)?))
 			}
 			_ => Ok(StageAction::Pass),
 		}

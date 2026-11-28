@@ -1,6 +1,6 @@
 #![cfg_attr(not(feature = "pack-assets"), allow(dead_code))]
 
-use crate::codec::{self, Bits, Command, Decoded, EntityClasses, Entry, FieldValue, Path, Schema, Value};
+use crate::codec::{self, Bits, Command, Decoded, Decoder, EntityClasses, Entry, FieldValue, Path, Schema, Value};
 use crate::demo::packet::field;
 use crate::demo::pb;
 use anyhow::{Result, bail};
@@ -8,11 +8,41 @@ use anyhow::{Result, bail};
 const INVALID_ENTITY_HANDLE: u32 = 0xFF_FFFF;
 const ENTITY_INDEX_MASK: u32 = 0x3FFF;
 
+pub fn decode_packet_entities_with_pvs(
+	schema: &Schema,
+	classes: &mut EntityClasses,
+	payload: &[u8],
+) -> Result<(Decoded, bool)> {
+	let mut data: &[u8] = &[];
+	let mut updated_entries = 0i32;
+	let mut has_pvs = false;
+	for fl in pb::fields(payload) {
+		let fl = fl?;
+		match fl.number {
+			field::PACKET_ENTITIES_ENTITY_DATA => {
+				if let Some(b) = fl.bytes() {
+					data = b;
+				}
+			}
+			field::PACKET_ENTITIES_UPDATED_ENTRIES => {
+				if let Some(v) = fl.varint() {
+					updated_entries = pb::int32(v);
+				}
+			}
+			field::PACKET_ENTITIES_HAS_PVS_VIS_BITS => {
+				if let Some(v) = fl.varint() {
+					has_pvs = pb::int32(v) != 0;
+				}
+			}
+			_ => {}
+		}
+	}
+	let decoded = codec::decode_entity_data(schema, classes, data, updated_entries, has_pvs)?;
+	Ok((decoded, has_pvs))
+}
+
 pub fn decode_packet_entities(schema: &Schema, classes: &mut EntityClasses, payload: &[u8]) -> Result<Decoded> {
-	let data = pb::get_bytes(payload, field::PACKET_ENTITIES_ENTITY_DATA)?.unwrap_or_default();
-	let updated_entries = pb::get_varint(payload, field::PACKET_ENTITIES_UPDATED_ENTRIES)?.map_or(0, pb::int32);
-	let has_pvs = pb::get_varint(payload, field::PACKET_ENTITIES_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
-	codec::decode_entity_data(schema, classes, data, updated_entries, has_pvs)
+	Ok(decode_packet_entities_with_pvs(schema, classes, payload)?.0)
 }
 
 pub(crate) fn read_varint(bits: &Bits, max_bytes: usize) -> u64 {
@@ -61,30 +91,45 @@ pub fn decode_value(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) ->
 	schema.decoder(class_id, path)?.decode(&mut bits.reader(), &schema.qf)
 }
 
-pub(crate) fn decode_f32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<f32> {
-	match decode_value(schema, class_id, path, bits)? {
+#[inline]
+pub(crate) fn decode_f32_with(dec: Decoder, schema: &Schema, bits: &Bits) -> Result<f32> {
+	match dec.decode(&mut bits.reader(), &schema.qf)? {
 		Value::F32(v) => Ok(v),
-		other => bail!("expected f32 at {path:?}, got {other:?}"),
+		other => bail!("expected f32, got {other:?}"),
 	}
 }
 
-pub fn decode_u32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u32> {
-	match decode_value(schema, class_id, path, bits)? {
+#[inline]
+pub(crate) fn decode_u32_with(dec: Decoder, schema: &Schema, bits: &Bits) -> Result<u32> {
+	match dec.decode(&mut bits.reader(), &schema.qf)? {
 		Value::U32(v) => Ok(v),
 		Value::I32(v) => Ok(v as u32),
 		Value::U64(v) => Ok(v as u32),
 		Value::Bool(v) => Ok(u32::from(v)),
-		other => bail!("expected u32 at {path:?}, got {other:?}"),
+		other => bail!("expected u32, got {other:?}"),
 	}
 }
 
-pub(crate) fn decode_u64(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u64> {
-	match decode_value(schema, class_id, path, bits)? {
+#[inline]
+pub(crate) fn decode_u64_with(dec: Decoder, schema: &Schema, bits: &Bits) -> Result<u64> {
+	match dec.decode(&mut bits.reader(), &schema.qf)? {
 		Value::U64(v) => Ok(v),
 		Value::U32(v) => Ok(u64::from(v)),
 		Value::Bool(v) => Ok(u64::from(v)),
-		other => bail!("expected u64 at {path:?}, got {other:?}"),
+		other => bail!("expected u64, got {other:?}"),
 	}
+}
+
+pub(crate) fn decode_f32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<f32> {
+	decode_f32_with(schema.decoder(class_id, path)?, schema, bits)
+}
+
+pub fn decode_u32(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u32> {
+	decode_u32_with(schema.decoder(class_id, path)?, schema, bits)
+}
+
+pub(crate) fn decode_u64(schema: &Schema, class_id: u32, path: &Path, bits: &Bits) -> Result<u64> {
+	decode_u64_with(schema.decoder(class_id, path)?, schema, bits)
 }
 
 // Maintains a path-sorted entity field list for O(log n) updates and body-group array writes.
@@ -111,9 +156,34 @@ impl<'a> FieldEditor<'a> {
 	}
 
 	pub(crate) fn upsert_all(&mut self, items: impl IntoIterator<Item = FieldValue>) {
-		for item in items {
-			self.upsert(item.path, item.value);
+		let iter = items.into_iter();
+		let (lo, _) = iter.size_hint();
+		if lo <= 2 && self.0.len() <= 8 {
+			for item in iter {
+				self.upsert(item.path, item.value);
+			}
+			return;
 		}
+		let start = self.0.len();
+		self.0.extend(iter);
+		if self.0.len() == start {
+			return;
+		}
+		// Stable sort preserves insertion order so later upserts overwrite earlier ones on duplicate paths.
+		self.0.sort_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
+		// Deduplicate keeping the last entry for each path.
+		let mut write = 0usize;
+		let len = self.0.len();
+		for read in 0..len {
+			if read + 1 < len && self.0[read].path == self.0[read + 1].path {
+				continue;
+			}
+			if write != read {
+				self.0.swap(write, read);
+			}
+			write += 1;
+		}
+		self.0.truncate(write);
 	}
 
 	pub(crate) fn copy_if_present(&mut self, from: &Path, to: Path) {

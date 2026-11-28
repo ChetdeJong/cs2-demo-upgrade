@@ -1,5 +1,6 @@
 use super::ag2_symbols::FiredParticle;
 use super::recipe::{AimCsParams, BlendKind, BoneMaskDag, MAX_RECIPE_TASKS, PoseRecipe, PoseTask};
+use crate::assets::ag2::SymbolId;
 
 pub(super) const NO_POSE: u32 = u32::MAX;
 
@@ -29,10 +30,17 @@ pub(super) enum PoseOp {
 	},
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct EventSpan {
+	pub(super) start: u32,
+	pub(super) len: u16,
+}
+
 #[derive(Default)]
 pub(super) struct PoseArena {
 	pub(super) ops: Vec<PoseOp>,
 	pub(super) particles: Vec<FiredParticle>,
+	pub(super) events: Vec<SymbolId>,
 }
 
 impl PoseArena {
@@ -40,6 +48,91 @@ impl PoseArena {
 		let idx = self.ops.len() as u32;
 		self.ops.push(op);
 		idx
+	}
+
+	#[inline]
+	pub(super) fn event_slice(&self, span: EventSpan) -> &[SymbolId] {
+		let start = span.start as usize;
+		&self.events[start..start + usize::from(span.len)]
+	}
+
+	#[inline]
+	pub(super) fn event_contains(&self, span: EventSpan, sym: SymbolId) -> bool {
+		self.event_slice(span).contains(&sym)
+	}
+
+	#[inline]
+	fn prepare_event_append(&mut self, base: EventSpan) -> usize {
+		let base_start = base.start as usize;
+		let base_end = base_start + usize::from(base.len);
+		if base_end == self.events.len() {
+			base_start
+		} else {
+			let s = self.events.len();
+			self.events.extend_from_within(base_start..base_end);
+			s
+		}
+	}
+
+	#[inline]
+	fn finish_event_span(&self, start: usize) -> EventSpan {
+		EventSpan {
+			start: start as u32,
+			len: (self.events.len() - start) as u16,
+		}
+	}
+
+	#[inline]
+	pub(super) fn push_events_unique(&mut self, base: EventSpan, extra: &[SymbolId]) -> EventSpan {
+		if extra.is_empty() {
+			return base;
+		}
+		if base.len == 0 {
+			let start = self.events.len();
+			for &sym in extra {
+				if !self.events[start..].contains(&sym) {
+					self.events.push(sym);
+				}
+			}
+			return self.finish_event_span(start);
+		}
+		let base_start = base.start as usize;
+		let base_end = base_start + usize::from(base.len);
+		if extra.iter().all(|sym| self.events[base_start..base_end].contains(sym)) {
+			return base;
+		}
+		let start = self.prepare_event_append(base);
+		for &sym in extra {
+			if !self.events[start..].contains(&sym) {
+				self.events.push(sym);
+			}
+		}
+		self.finish_event_span(start)
+	}
+
+	#[inline]
+	pub(super) fn merge_event_spans(&mut self, a: EventSpan, b: EventSpan) -> EventSpan {
+		if b.len == 0 {
+			return a;
+		}
+		if a.len == 0 {
+			return b;
+		}
+		let a_start = a.start as usize;
+		let a_end = a_start + usize::from(a.len);
+		let b_start = b.start as usize;
+		let b_end = b_start + usize::from(b.len);
+		if (b_start..b_end).all(|i| self.events[a_start..a_end].contains(&self.events[i])) {
+			return a;
+		}
+		let start = self.prepare_event_append(a);
+		for i in b_start..b_end {
+			let sym = self.events[i];
+			if !self.events[start..].contains(&sym) {
+				self.events.push(sym);
+			}
+		}
+		self.finish_event_span(start)
 	}
 }
 

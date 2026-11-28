@@ -4,6 +4,7 @@ use super::{SCHEMA_RULES, TARGET_PATCH};
 use crate::assets::{self, Remap14155};
 use crate::codec::{self, Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema, Value};
 use crate::convert::Verify;
+use crate::convert::bench::{StageTimings, Timer};
 use crate::convert::common::{BaselinePair, get_or_init_once, patch_file_header, patch_server_info};
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::manifest::{self, Edit};
@@ -16,7 +17,7 @@ use crate::convert::string_tables::{
 use crate::demo::packet::{self, field, msg};
 use crate::demo::{Demo, NetMessage, cmd, netmsg, pb};
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 pub(super) const MOVED_MODEL_PREFIX: &str = "characters/models/";
@@ -60,15 +61,15 @@ pub(crate) struct TargetBundle {
 	pub(super) max_classes: u32,
 	pub(super) send_tables: Vec<u8>,
 	pub(super) class_info: Vec<u8>,
-	schema: Schema,
-	named: NamedSchema,
+	pub(super) schema: Schema,
+	pub(super) named: NamedSchema,
 	pub(super) anim_task_types: ReferenceTable,
 	pub(super) anim_asset_data: ReferenceTable,
 	pub(super) pawn_static_ag2: Vec<FieldValue>,
 	baseline_defaults: HashMap<u32, Vec<FieldValue>>,
 	pub(super) remap: Remap14155,
-	ag2: crate::assets::ag2::Ag2Bundle,
-	ag2_syms: super::ag2_symbols::Ag2Symbols,
+	pub(super) ag2: crate::assets::ag2::Ag2Bundle,
+	pub(super) ag2_syms: super::ag2_symbols::Ag2Symbols,
 }
 
 fn build_anim_asset_data(
@@ -213,34 +214,35 @@ fn find_last_sign_on_create(src: &Demo<'_>) -> Result<Option<(usize, usize)>> {
 }
 
 pub(crate) struct Port14155<'a> {
-	target: &'a TargetBundle,
-	source_schema: &'a Schema,
-	mapper: SchemaMapper<'a>,
+	pub(super) target: &'static TargetBundle,
+	pub(super) source_schema: &'a Schema,
+	pub(super) mapper: SchemaMapper<'a>,
 	baselines: BaselineRewriter,
 	baseline_cache: HashMap<BaselinePair, BaselinePair>,
-	pawn_appearance: PawnAppearanceTracker<'a>,
+	pub(super) pawn_appearance: PawnAppearanceTracker<'static>,
 	pawn_paths: PawnPaths,
-	ag2_tracker: Ag2Tracker,
-	has_dropped_classes: bool,
-	game_events: GameEventTracker,
-	effects: EffectEmitter,
-	pending_hurt: Vec<PlayerHurtEvent>,
-	weapon_attach_paths: BTreeMap<u32, Option<(Path, Path)>>,
-	last_sign_on_create: Option<(usize, usize)>,
+	pub(super) ag2_tracker: Ag2Tracker,
+	pub(super) has_dropped_classes: bool,
+	pub(super) game_events: GameEventTracker,
+	pub(super) effects: EffectEmitter,
+	pub(super) pending_hurt: Vec<PlayerHurtEvent>,
+	#[allow(clippy::option_option)]
+	weapon_attach_paths: Vec<Option<Option<(Path, Path)>>>,
+	pub(super) last_sign_on_create: Option<(usize, usize)>,
 	verify: Verify,
-	source_classes: EntityClasses,
-	output_classes: EntityClasses,
-	server_tick: u32,
+	pub(super) source_classes: EntityClasses,
+	pub(super) output_classes: EntityClasses,
+	pub(super) server_tick: u32,
 	headers_patched: usize,
 	server_infos_patched: usize,
 	send_tables_replaced: usize,
 	class_infos_replaced: usize,
-	report: Report,
+	pub(super) report: Report,
 }
 
 impl<'a> Port14155<'a> {
 	pub(crate) fn new(
-		target: &'a TargetBundle,
+		target: &'static TargetBundle,
 		source_schema: &'a Schema,
 		source_named: &'a NamedSchema,
 		src: &Demo<'_>,
@@ -274,7 +276,7 @@ impl<'a> Port14155<'a> {
 			game_events: GameEventTracker::default(),
 			effects: EffectEmitter::default(),
 			pending_hurt: Vec::new(),
-			weapon_attach_paths: BTreeMap::new(),
+			weapon_attach_paths: vec![None; target.schema.classes.len()],
 			last_sign_on_create,
 			verify,
 			source_classes: EntityClasses::default(),
@@ -363,13 +365,13 @@ impl<'a> Port14155<'a> {
 			.unwrap_or(patched))
 	}
 
-	fn apply_pawn_static_ag2(&self, class_id: u32, fields: &mut Vec<FieldValue>) {
+	pub(super) fn apply_pawn_static_ag2(&self, class_id: u32, fields: &mut Vec<FieldValue>) {
 		if class_id == self.pawn_paths.pawn {
 			FieldEditor::new(fields).upsert_all(self.target.pawn_static_ag2.iter().cloned());
 		}
 	}
 
-	fn mark_processed(&self, class_id: u32, fields: &mut Vec<FieldValue>) {
+	pub(super) fn mark_processed(&self, class_id: u32, fields: &mut Vec<FieldValue>) {
 		if class_id != self.pawn_paths.pawn {
 			return;
 		}
@@ -379,7 +381,7 @@ impl<'a> Port14155<'a> {
 		}));
 	}
 
-	fn trim_anim_timing(&self, class_id: u32, fields: &mut Vec<FieldValue>) -> Result<()> {
+	pub(super) fn trim_anim_timing(&self, class_id: u32, fields: &mut Vec<FieldValue>) -> Result<()> {
 		if class_id != self.pawn_paths.pawn {
 			return Ok(());
 		}
@@ -399,7 +401,7 @@ impl<'a> Port14155<'a> {
 		Ok(())
 	}
 
-	fn renumber_hit_bones(&mut self, class_id: u32, fields: &mut [FieldValue]) -> Result<()> {
+	pub(super) fn renumber_hit_bones(&mut self, class_id: u32, fields: &mut [FieldValue]) -> Result<()> {
 		if class_id != self.pawn_paths.pawn {
 			return Ok(());
 		}
@@ -416,8 +418,11 @@ impl<'a> Port14155<'a> {
 	}
 
 	fn weapon_attach_for(&mut self, class_id: u32) -> Result<Option<(Path, Path)>> {
-		if let Some(cached) = self.weapon_attach_paths.get(&class_id) {
-			return Ok(*cached);
+		let idx = class_id as usize;
+		if idx < self.weapon_attach_paths.len()
+			&& let Some(cached) = self.weapon_attach_paths[idx]
+		{
+			return Ok(cached);
 		}
 		let named = &self.target.named;
 		let is_weapon = super::is_weapon_class(&self.target.schema, named, class_id);
@@ -442,11 +447,14 @@ impl<'a> Port14155<'a> {
 			}
 			_ => None,
 		};
-		self.weapon_attach_paths.insert(class_id, found);
+		if idx >= self.weapon_attach_paths.len() {
+			self.weapon_attach_paths.resize(idx + 1, None);
+		}
+		self.weapon_attach_paths[idx] = Some(found);
 		Ok(found)
 	}
 
-	fn attach_weapon(&mut self, class_id: u32, fields: &mut Vec<FieldValue>) -> Result<()> {
+	pub(super) fn attach_weapon(&mut self, class_id: u32, fields: &mut Vec<FieldValue>) -> Result<()> {
 		let Some((parent_path, attach_path)) = self.weapon_attach_for(class_id)? else {
 			return Ok(());
 		};
@@ -573,17 +581,21 @@ impl<'a> Port14155<'a> {
 		string_tables::rewrite_snapshot(bytes, true, &refs, |k, v| self.convert_baseline_entry(k, v, false))
 	}
 
-	fn port_packet_frame(&mut self, frame: &mut StreamFrame<'_>) -> Result<Vec<u8>> {
+	fn port_packet_frame(&mut self, frame: &mut StreamFrame<'_>, timings: &mut StageTimings) -> Result<Vec<u8>> {
 		let frame_cmd = frame.cmd();
 		let frame_index = frame.index();
 		let is_full_packet = frame_cmd == cmd::FULL_PACKET;
+		let t_dec = Timer::start();
 		let mut data = frame.take_or_decompress()?;
+		timings.add_decompress(t_dec);
 		if is_full_packet && let Some(snapshot_bytes) = pb::get_bytes(&data, field::FULL_PACKET_STRING_TABLE)? {
 			let patched = self.rewrite_snapshot(snapshot_bytes)?;
 			data = pb::set_bytes(&data, field::FULL_PACKET_STRING_TABLE, &patched)?.0;
 		}
 
+		let t_split = Timer::start();
 		let mut stream = netmsg::split(packet::stream(frame_cmd, &data)?)?;
+		timings.add_packet_split(t_split);
 		if !is_full_packet && let Some(tick_msg) = stream.messages.iter().find(|m| m.msg_type == msg::NET_TICK) {
 			self.server_tick = pb::get_varint(&tick_msg.payload, field::NET_TICK_TICK)?.unwrap_or(0) as u32;
 		}
@@ -619,9 +631,13 @@ impl<'a> Port14155<'a> {
 					}
 					None
 				}
-				msg::SVC_PACKET_ENTITIES => {
-					Some(self.port_entity_message(message, is_full_packet, &mut live_source, &mut extra_msgs)?)
-				}
+				msg::SVC_PACKET_ENTITIES => Some(self.port_entity_message(
+					message,
+					is_full_packet,
+					&mut live_source,
+					&mut extra_msgs,
+					timings,
+				)?),
 				_ => None,
 			};
 			if let Some(payload) = replacement {
@@ -651,7 +667,9 @@ impl<'a> Port14155<'a> {
 			self.source_classes = live_source;
 		}
 		if stream_changed {
+			let t_join = Timer::start();
 			data = packet::with_stream(frame_cmd, &data, &netmsg::join(&stream))?;
+			timings.add_packet_join(t_join);
 		}
 		Ok(data)
 	}
@@ -662,83 +680,18 @@ impl<'a> Port14155<'a> {
 		is_full_packet: bool,
 		live_source: &mut EntityClasses,
 		extra_msgs: &mut Vec<NetMessage>,
+		timings: &mut StageTimings,
 	) -> Result<Vec<u8>> {
-		let has_pvs =
-			pb::get_varint(&message.payload, field::PACKET_ENTITIES_HAS_PVS_VIS_BITS)?.map_or(0, pb::int32) != 0;
-		let out_of_pvs = if is_full_packet {
-			Vec::new()
-		} else {
-			self.output_classes.out_of_pvs_entities()
-		};
 		let before_classes = self.has_dropped_classes.then(|| live_source.clone());
-		let decoded = field_ops::decode_packet_entities(self.source_schema, live_source, &message.payload)?;
+		let t_edec = Timer::start();
+		let (decoded, has_pvs) =
+			field_ops::decode_packet_entities_with_pvs(self.source_schema, live_source, &message.payload)?;
+		timings.add_entity_decode(t_edec);
 
-		let kept: Vec<Entry> = if let Some(before_classes) = &before_classes {
-			decoded
-				.entries
-				.into_iter()
-				.filter(|entry| {
-					let class_id = match entry.command {
-						Command::Create { class_id, .. } => Some(class_id),
-						_ => before_classes.get(entry.index),
-					};
-					let drop = class_id.is_some_and(|c| self.mapper.map_class_opt(c).is_none());
-					if drop && matches!(entry.command, Command::Create { .. }) {
-						self.report.entities_removed += 1;
-					}
-					!drop
-				})
-				.collect()
-		} else {
-			decoded.entries
-		};
-
-		let mut converted = Vec::with_capacity(kept.len());
-		for entry in &kept {
-			let command = match &entry.command {
-				Command::Create {
-					class_id,
-					serial,
-					unknown,
-					fields,
-				} => {
-					let (new_class, mut mapped) = self.mapper.map_fields(*class_id, fields)?;
-					self.pawn_appearance
-						.apply_to_entity(entry.index, new_class, &mut mapped, true, is_full_packet)?;
-					self.mark_processed(new_class, &mut mapped);
-					self.apply_pawn_static_ag2(new_class, &mut mapped);
-					self.trim_anim_timing(new_class, &mut mapped)?;
-					self.renumber_hit_bones(new_class, &mut mapped)?;
-					self.attach_weapon(new_class, &mut mapped)?;
-					Command::Create {
-						class_id: new_class,
-						serial: *serial,
-						unknown: *unknown,
-						fields: mapped,
-					}
-				}
-				Command::Update { pvs_high_bit, fields } => {
-					let old_class = live_source
-						.get(entry.index)
-						.with_context(|| format!("update of unknown entity {}", entry.index))?;
-					let (new_class, mut mapped) = self.mapper.map_fields(old_class, fields)?;
-					self.pawn_appearance
-						.apply_to_entity(entry.index, new_class, &mut mapped, false, is_full_packet)?;
-					self.trim_anim_timing(new_class, &mut mapped)?;
-					self.renumber_hit_bones(new_class, &mut mapped)?;
-					self.attach_weapon(new_class, &mut mapped)?;
-					Command::Update {
-						pvs_high_bit: *pvs_high_bit,
-						fields: mapped,
-					}
-				}
-				other => other.clone(),
-			};
-			converted.push(Entry {
-				index: entry.index,
-				command,
-			});
-		}
+		let t_map = Timer::start();
+		let mut converted =
+			self.map_packet_entries(decoded.entries, live_source, before_classes.as_ref(), is_full_packet)?;
+		timings.add_schema_map(t_map);
 
 		let mut live_output = if is_full_packet {
 			self.output_classes.clone()
@@ -757,7 +710,6 @@ impl<'a> Port14155<'a> {
 			bundle: &self.target.ag2,
 			syms: &self.target.ag2_syms,
 			classes: &live_output,
-			out_of_pvs: &out_of_pvs,
 			hurt_events: &hurt_events,
 			has_pvs,
 			is_full_packet,
@@ -765,11 +717,12 @@ impl<'a> Port14155<'a> {
 			effects: &mut self.effects,
 			extra_msgs,
 			report: &mut self.report,
+			timings,
 		};
 		self.ag2_tracker.apply(&mut ag2_ctx, &mut converted)?;
 
 		if !is_full_packet {
-			codec::drop_out_of_pvs_updates(&mut converted, &out_of_pvs);
+			codec::drop_out_of_pvs_updates(&mut converted, &live_output);
 		}
 
 		live_output.follow(&converted)?;
@@ -777,37 +730,72 @@ impl<'a> Port14155<'a> {
 			self.output_classes = live_output;
 		}
 
-		let (encoded, field_bits) = codec::encode_message_entities(
+		let t_eenc = Timer::start();
+		let patched = encode_packet_entities_msg(
 			&self.target.schema,
 			&message.payload,
 			&converted,
 			has_pvs,
-			None,
 			&decoded.tail,
 		)?;
-		let serialized = codec::serialized_entities(&converted, &field_bits);
-		let entry_count = converted.len();
-
-		let mut edits = [
-			pb::Edit::bytes(field::PACKET_ENTITIES_ENTITY_DATA, &encoded),
-			pb::Edit::bytes(field::PACKET_ENTITIES_SERIALIZED_ENTITIES, &serialized),
-			pb::Edit::varint(field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64),
-		];
-		let mut patched = pb::set_fields(&message.payload, &mut edits)?;
-		ensure!(
-			edits[0].replaced == 1,
-			"svc_PacketEntities has {} entity_data fields",
-			edits[0].replaced
-		);
-		ensure!(
-			edits[1].replaced == 1,
-			"svc_PacketEntities has {} serialized_entities fields",
-			edits[1].replaced
-		);
-		if edits[2].replaced == 0 && entry_count > 0 {
-			pb::write_varint_field(&mut patched, field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64);
-		}
+		timings.add_entity_encode(t_eenc);
 		Ok(patched)
+	}
+
+	pub(super) fn map_packet_entries(
+		&mut self,
+		entries: Vec<Entry>,
+		live_source: &EntityClasses,
+		before_classes: Option<&EntityClasses>,
+		is_full_packet: bool,
+	) -> Result<Vec<Entry>> {
+		let mut converted: Vec<Entry> = if let Some(before_classes) = before_classes {
+			entries
+				.into_iter()
+				.filter(|entry| {
+					let class_id = match entry.command {
+						Command::Create { class_id, .. } => Some(class_id),
+						_ => before_classes.get(entry.index),
+					};
+					let drop = class_id.is_some_and(|c| self.mapper.map_class_opt(c).is_none());
+					if drop && matches!(entry.command, Command::Create { .. }) {
+						self.report.entities_removed += 1;
+					}
+					!drop
+				})
+				.collect()
+		} else {
+			entries
+		};
+
+		for entry in &mut converted {
+			match &mut entry.command {
+				Command::Create { class_id, fields, .. } => {
+					let new_class = self.mapper.map_fields_in_place(*class_id, fields)?;
+					*class_id = new_class;
+					self.pawn_appearance
+						.apply_to_entity(entry.index, new_class, fields, true, is_full_packet)?;
+					self.mark_processed(new_class, fields);
+					self.apply_pawn_static_ag2(new_class, fields);
+					self.trim_anim_timing(new_class, fields)?;
+					self.renumber_hit_bones(new_class, fields)?;
+					self.attach_weapon(new_class, fields)?;
+				}
+				Command::Update { fields, .. } => {
+					let old_class = live_source
+						.get(entry.index)
+						.with_context(|| format!("update of unknown entity {}", entry.index))?;
+					let new_class = self.mapper.map_fields_in_place(old_class, fields)?;
+					self.pawn_appearance
+						.apply_to_entity(entry.index, new_class, fields, false, is_full_packet)?;
+					self.trim_anim_timing(new_class, fields)?;
+					self.renumber_hit_bones(new_class, fields)?;
+					self.attach_weapon(new_class, fields)?;
+				}
+				_ => {}
+			}
+		}
+		Ok(converted)
 	}
 
 	pub(crate) fn finish(mut self) -> Result<Report> {
@@ -839,13 +827,13 @@ impl<'a> Port14155<'a> {
 }
 
 impl Stage for Port14155<'_> {
-	fn process(&mut self, frame: &mut StreamFrame<'_>) -> Result<StageAction> {
+	fn process(&mut self, frame: &mut StreamFrame<'_>, timings: &mut StageTimings) -> Result<StageAction> {
 		self.report.frames += 1;
 		match frame.cmd() {
 			// 14141 (AG1) stored baked skeleton poses in DEM_AnimationHeader/DEM_AnimationData;
 			// 14155 (AG2) replaces them with m_SerializePoseRecipeAG2* entity fields, so drop these frames.
 			cmd::ANIMATION_HEADER | cmd::ANIMATION_DATA => Ok(StageAction::Drop),
-			cmd::FILE_HEADER => Ok(StageAction::Replace(self.patch_file_header(&frame.data()?)?)),
+			cmd::FILE_HEADER => Ok(StageAction::Replace(self.patch_file_header(frame.data()?)?)),
 			cmd::SEND_TABLES => {
 				self.send_tables_replaced += 1;
 				Ok(StageAction::Replace(self.target.send_tables.clone()))
@@ -854,15 +842,48 @@ impl Stage for Port14155<'_> {
 				self.class_infos_replaced += 1;
 				Ok(StageAction::Replace(self.target.class_info.clone()))
 			}
-			cmd::STRING_TABLES => Ok(StageAction::Replace(self.rewrite_snapshot(&frame.data()?)?)),
-			cmd::SPAWN_GROUPS => match self.rewrite_spawn_groups(&frame.data()?)? {
+			cmd::STRING_TABLES => Ok(StageAction::Replace(self.rewrite_snapshot(frame.data()?)?)),
+			cmd::SPAWN_GROUPS => match self.rewrite_spawn_groups(frame.data()?)? {
 				Some(bytes) => Ok(StageAction::Replace(bytes)),
 				None => Ok(StageAction::Pass),
 			},
 			cmd::PACKET | cmd::SIGNON_PACKET | cmd::FULL_PACKET => {
-				Ok(StageAction::Replace(self.port_packet_frame(frame)?))
+				Ok(StageAction::Replace(self.port_packet_frame(frame, timings)?))
 			}
 			_ => Ok(StageAction::Pass),
 		}
 	}
+}
+
+pub(super) fn encode_packet_entities_msg(
+	schema: &Schema,
+	orig_payload: &[u8],
+	converted: &[Entry],
+	has_pvs: bool,
+	tail: &Bits,
+) -> Result<Vec<u8>> {
+	let (encoded, field_bits) = codec::encode_message_entities(schema, orig_payload, converted, has_pvs, None, tail)?;
+	let serialized = codec::serialized_entities(converted, &field_bits);
+	let entry_count = converted.len();
+
+	let mut edits = [
+		pb::Edit::bytes(field::PACKET_ENTITIES_ENTITY_DATA, &encoded),
+		pb::Edit::bytes(field::PACKET_ENTITIES_SERIALIZED_ENTITIES, &serialized),
+		pb::Edit::varint(field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64),
+	];
+	let mut patched = pb::set_fields(orig_payload, &mut edits)?;
+	ensure!(
+		edits[0].replaced == 1,
+		"svc_PacketEntities has {} entity_data fields",
+		edits[0].replaced
+	);
+	ensure!(
+		edits[1].replaced == 1,
+		"svc_PacketEntities has {} serialized_entities fields",
+		edits[1].replaced
+	);
+	if edits[2].replaced == 0 && entry_count > 0 {
+		pb::write_varint_field(&mut patched, field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64);
+	}
+	Ok(patched)
 }

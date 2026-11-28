@@ -302,7 +302,7 @@ pub struct MappingStats {
 	pub resources_remapped: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum FieldPlan {
 	Drop,
 	Copy(Path),
@@ -311,7 +311,6 @@ enum FieldPlan {
 		target_path: Path,
 		source_decoder: Decoder,
 		encoder_idx: usize,
-		field_desc: String,
 	},
 }
 
@@ -339,7 +338,7 @@ pub struct SchemaMapper<'a> {
 	target_schema: &'a Schema,
 	source_named: &'a NamedSchema,
 	target_named: &'a NamedSchema,
-	resource_remap: BTreeMap<u64, u64>,
+	resource_remap: FastMap<u64, u64>,
 	rules: SchemaRules,
 	class_id_table: Vec<Option<u32>>,
 	plan_cache: FastMap<(u32, Path), usize>,
@@ -374,7 +373,7 @@ impl<'a> SchemaMapper<'a> {
 			target_schema,
 			source_named,
 			target_named,
-			resource_remap,
+			resource_remap: resource_remap.into_iter().collect(),
 			rules,
 			class_id_table,
 			plan_cache: FastMap::default(),
@@ -400,72 +399,93 @@ impl<'a> SchemaMapper<'a> {
 	}
 
 	pub fn map_fields(&mut self, source_class: u32, fields: &[FieldValue]) -> Result<(u32, Vec<FieldValue>)> {
+		let mut owned = fields.to_vec();
+		let target_class = self.map_fields_in_place(source_class, &mut owned)?;
+		Ok((target_class, owned))
+	}
+
+	pub fn map_fields_in_place(&mut self, source_class: u32, fields: &mut Vec<FieldValue>) -> Result<u32> {
 		let target_class = self.map_class(source_class)?;
-		let mut mapped = Vec::with_capacity(fields.len());
-
-		for field in fields {
-			let plan_idx = self.plan_for(source_class, &field.path)?;
-			match &self.plans[plan_idx] {
-				FieldPlan::Drop => self.stats.fields_dropped += 1,
-				&FieldPlan::Copy(target_path) => {
-					self.stats.fields_copied += 1;
-					mapped.push(FieldValue {
-						path: target_path,
-						value: field.value.clone(),
-					});
-				}
-				&FieldPlan::RemapResource(target_path) => {
-					self.stats.fields_copied += 1;
-					let value = match self.resource_remap.get(&field_ops::read_resource_id(&field.value)) {
-						Some(&new_id) => {
-							self.stats.resources_remapped += 1;
-							crate::codec::Bits::varint(new_id)
-						}
-						None => field.value.clone(),
-					};
-					mapped.push(FieldValue {
-						path: target_path,
-						value,
-					});
-				}
-				&FieldPlan::Requantise {
-					target_path,
-					source_decoder,
-					encoder_idx,
-					ref field_desc,
-				} => {
-					let value = match source_decoder.decode(&mut field.value.reader(), &self.source_schema.qf)? {
-						Value::F32(v) => v,
-						other => bail!("{field_desc}: re-quantising non-float value {other:?}"),
-					};
-					self.stats.fields_requantised += 1;
-					mapped.push(FieldValue {
-						path: target_path,
-						value: self.qf_encoders[encoder_idx].encode(value).clone(),
-					});
-				}
-			}
-		}
-
-		mapped.sort_by_key(|a| a.path);
-		ensure!(
-			mapped.windows(2).all(|pair| pair[0].path != pair[1].path),
-			"two source fields mapped to the same target path"
-		);
-
+		let mut top_copy_vals: Vec<(Path, crate::codec::Bits)> = Vec::new();
 		if !self.rules.top_level_copies.is_empty() {
 			let copies = self.top_level_copies_for(source_class, target_class);
 			if !copies.is_empty() {
-				let mut editor = FieldEditor::new(&mut mapped);
 				for &(from_path, to_path) in copies {
 					if let Some(fv) = fields.iter().find(|f| f.path == from_path) {
-						editor.upsert(to_path, fv.value.clone());
+						top_copy_vals.push((to_path, fv.value.clone()));
 					}
 				}
 			}
 		}
 
-		Ok((target_class, mapped))
+		let mut write = 0usize;
+		let mut is_sorted = true;
+		let len = fields.len();
+		for read in 0..len {
+			let plan_idx = self.plan_for(source_class, &fields[read].path)?;
+			match self.plans[plan_idx] {
+				FieldPlan::Drop => {
+					self.stats.fields_dropped += 1;
+					continue;
+				}
+				FieldPlan::Copy(target_path) => {
+					self.stats.fields_copied += 1;
+					fields[read].path = target_path;
+				}
+				FieldPlan::RemapResource(target_path) => {
+					self.stats.fields_copied += 1;
+					if let Some(&new_id) = self
+						.resource_remap
+						.get(&field_ops::read_resource_id(&fields[read].value))
+					{
+						self.stats.resources_remapped += 1;
+						fields[read].value = crate::codec::Bits::varint(new_id);
+					}
+					fields[read].path = target_path;
+				}
+				FieldPlan::Requantise {
+					target_path,
+					source_decoder,
+					encoder_idx,
+				} => {
+					let value = match source_decoder.decode(&mut fields[read].value.reader(), &self.source_schema.qf)? {
+						Value::F32(v) => v,
+						other => bail!(
+							"{}: re-quantising non-float value {other:?}",
+							self.source_named.describe_path(source_class, &fields[read].path)
+						),
+					};
+					self.stats.fields_requantised += 1;
+					fields[read].path = target_path;
+					fields[read].value = self.qf_encoders[encoder_idx].encode(value).clone();
+				}
+			}
+			if write != read {
+				fields.swap(write, read);
+			}
+			if write > 0 && fields[write - 1].path >= fields[write].path {
+				is_sorted = false;
+			}
+			write += 1;
+		}
+		fields.truncate(write);
+
+		if !is_sorted {
+			fields.sort_by_key(|a| a.path);
+			ensure!(
+				fields.windows(2).all(|pair| pair[0].path != pair[1].path),
+				"two source fields mapped to the same target path"
+			);
+		}
+
+		if !top_copy_vals.is_empty() {
+			let mut editor = FieldEditor::new(fields);
+			for (to_path, value) in top_copy_vals {
+				editor.upsert(to_path, value);
+			}
+		}
+
+		Ok(target_class)
 	}
 
 	fn top_level_copies_for(&mut self, source_class: u32, target_class: u32) -> &[(Path, Path)] {
@@ -623,6 +643,7 @@ impl<'a> SchemaMapper<'a> {
 		Ok(idx)
 	}
 
+	#[inline]
 	fn plan_for(&mut self, source_class: u32, path: &Path) -> Result<usize> {
 		if let Some(&idx) = self.plan_cache.get(&(source_class, *path)) {
 			return Ok(idx);
@@ -668,7 +689,6 @@ impl<'a> SchemaMapper<'a> {
 			ResolvedLeaf::ChangedEncoding => {
 				let source_decoder = self.source_schema.decoder(source_class, path)?;
 				let target_decoder = self.target_schema.decoder(target_class, &target_path)?;
-				let field_desc = self.source_named.describe_path(source_class, path);
 				match target_decoder {
 					Decoder::QuantizedFloat(_) => {
 						let target_field = self
@@ -680,7 +700,6 @@ impl<'a> SchemaMapper<'a> {
 							target_path,
 							source_decoder,
 							encoder_idx,
-							field_desc,
 						})
 					}
 					d if d == source_decoder => Ok(FieldPlan::Copy(target_path)),
