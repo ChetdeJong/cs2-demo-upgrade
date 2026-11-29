@@ -5,7 +5,9 @@ use super::pawn::{DUCK_VIEW, FLINCH_FIRE_TIMER_SECS, FLINCH_TIMER_SECS};
 pub(super) use super::pawn::{MAX_DT_SECS, MIN_DT_SECS, MOVETYPE_LADDER, PawnBaseline, PawnPaths, PawnState};
 use super::port::Report;
 use super::recipe::{PawnRecipeSlots, RecipeScratch};
-use super::weapons::{TICK_RATE_HZ, WeaponAction, WeaponBaseline, WeaponPaths, WeaponState, weapon_paths_for};
+use super::weapons::{
+	TICK_RATE_HZ, WeaponAction, WeaponBaseline, WeaponPaths, WeaponState, cz75_full_reserve, weapon_paths_for,
+};
 use crate::assets::ag2::Ag2Bundle;
 use crate::codec::{Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema};
 use crate::convert::bench::StageTimings;
@@ -31,6 +33,7 @@ pub(super) struct Ag2Tracker {
 	recipe_scratch: RecipeScratch,
 	pub(super) prev_tick: u32,
 	pub(super) cam_last_tick: Option<u32>,
+	cz75_full_reserve: i32,
 }
 
 pub(super) struct ApplyCtx<'a> {
@@ -50,7 +53,7 @@ pub(super) struct ApplyCtx<'a> {
 }
 
 impl Ag2Tracker {
-	pub(super) fn new(schema: &Schema, named: &NamedSchema) -> Result<Self> {
+	pub(super) fn new(schema: &Schema, named: &NamedSchema, source_patch: i32) -> Result<Self> {
 		Ok(Self {
 			pawn_paths: PawnPaths::resolve(schema, named)?,
 			weapon_paths: vec![None; schema.classes.len()],
@@ -66,6 +69,7 @@ impl Ag2Tracker {
 			recipe_scratch: RecipeScratch::default(),
 			prev_tick: 0,
 			cam_last_tick: None,
+			cz75_full_reserve: cz75_full_reserve(source_patch),
 		})
 	}
 
@@ -197,7 +201,7 @@ impl Ag2Tracker {
 					} else if let Some(wp) = weapon_paths_for(&mut self.weapon_paths, schema, named, *class_id)? {
 						fields.retain(|f| f.path != wp.h_sequence);
 						let base = self.weapon_baselines.get(class_id).cloned().unwrap_or_default();
-						let mut wpn = WeaponState::new(*class_id, &wp.class_name, &base, syms);
+						let mut wpn = WeaponState::new(*class_id, &wp.class_name, &base, self.cz75_full_reserve, syms);
 						wpn.decode_fields(schema, wp, fields, true, syms)?;
 						self.weapons.insert(idx, wpn);
 						self.created_weapons.push(idx);

@@ -9,12 +9,19 @@ use anyhow::{Context, Result};
 pub(super) const TICK_RATE_HZ: f32 = 64.0;
 
 // `CUtlStringToken` (MurmurHash2, seed 0x31415926, bitcast to i32) of weapon magazine bone names
-// observed in native 14155 `CS_UM_WeaponMagDrop` messages: "clip", "magazine", "elite", "ammobox", "mag".
+// in each weapon's 14155 skeleton, as sent in native `CS_UM_WeaponMagDrop`: "clip", "magazine", "elite", "ammobox", "mag".
 const TOKEN_CLIP: i32 = -736_081_269;
 const TOKEN_MAGAZINE: i32 = 1_401_616_356;
 const TOKEN_ELITE: i32 = 1_070_956_809;
 const TOKEN_AMMOBOX: i32 = -1_124_847_039;
 const TOKEN_MAG: i32 = -1_564_838_844;
+
+// CZ75 `reload2` / `reload2_empty` drop ticks, played once the front magazine is gone.
+const CZ75_RELOAD2_MAG_DROP: (u32, u32) = (32, 36);
+
+pub(super) fn cz75_full_reserve(source_patch: i32) -> i32 {
+	if source_patch >= 14141 { 2 } else { 12 }
+}
 
 const WPN_STATE_DROPPED: u32 = 1;
 const WPN_STATE_HOLSTERED: u32 = 10;
@@ -44,7 +51,7 @@ pub(super) struct WeaponMeta {
 	pub(super) weapon_type: &'static str,
 	weapon_category: &'static str,
 	pub(super) ammo_max: u16,
-	mag_drop: Option<(i32, u32)>,
+	mag_drop: Option<(i32, u32, u32)>,
 	pub(super) default_silenced: bool,
 }
 
@@ -52,7 +59,7 @@ const fn meta(
 	weapon_type: &'static str,
 	weapon_category: &'static str,
 	ammo_max: u16,
-	mag_drop: Option<(i32, u32)>,
+	mag_drop: Option<(i32, u32, u32)>,
 ) -> WeaponMeta {
 	WeaponMeta {
 		weapon_type,
@@ -67,7 +74,7 @@ const fn meta_silenced(
 	weapon_type: &'static str,
 	weapon_category: &'static str,
 	ammo_max: u16,
-	mag_drop: Option<(i32, u32)>,
+	mag_drop: Option<(i32, u32, u32)>,
 ) -> WeaponMeta {
 	WeaponMeta {
 		weapon_type,
@@ -80,57 +87,92 @@ const fn meta_silenced(
 
 fn meta_by_def(def: u32) -> Option<WeaponMeta> {
 	Some(match def {
-		1 => meta("weapon_deagle", "weapon_category_pistol", 7, Some((TOKEN_CLIP, 26))),
-		2 => meta("weapon_elite", "weapon_category_pistol", 30, Some((TOKEN_ELITE, 28))),
+		1 => meta("weapon_deagle", "weapon_category_pistol", 7, Some((TOKEN_CLIP, 25, 32))),
+		2 => meta(
+			"weapon_elite",
+			"weapon_category_pistol",
+			30,
+			Some((TOKEN_ELITE, 28, 28)),
+		),
 		3 => meta(
 			"weapon_fiveseven",
 			"weapon_category_pistol",
 			20,
-			Some((TOKEN_MAGAZINE, 39)),
+			Some((TOKEN_MAGAZINE, 39, 39)),
 		),
-		4 => meta("weapon_glock", "weapon_category_pistol", 20, Some((TOKEN_MAGAZINE, 35))),
-		7 => meta("weapon_ak47", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 38))),
-		8 => meta("weapon_aug", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 38))),
-		9 => meta("weapon_awp", "weapon_category_sniper", 5, Some((TOKEN_CLIP, 43))),
-		10 => meta("weapon_famas", "weapon_category_rifle", 25, Some((TOKEN_MAGAZINE, 50))),
-		11 => meta("weapon_g3sg1", "weapon_category_sniper", 20, Some((TOKEN_CLIP, 40))),
+		4 => meta(
+			"weapon_glock",
+			"weapon_category_pistol",
+			20,
+			Some((TOKEN_MAGAZINE, 35, 38)),
+		),
+		7 => meta("weapon_ak47", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 38, 38))),
+		8 => meta("weapon_aug", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 43, 43))),
+		9 => meta("weapon_awp", "weapon_category_sniper", 5, Some((TOKEN_CLIP, 43, 43))),
+		10 => meta(
+			"weapon_famas",
+			"weapon_category_rifle",
+			25,
+			Some((TOKEN_MAGAZINE, 50, 50)),
+		),
+		11 => meta("weapon_g3sg1", "weapon_category_sniper", 20, Some((TOKEN_CLIP, 98, 98))),
 		13 => meta(
 			"weapon_galilar",
 			"weapon_category_rifle",
 			35,
-			Some((TOKEN_MAGAZINE, 38)),
+			Some((TOKEN_MAGAZINE, 46, 46)),
 		),
 		14 => meta(
 			"weapon_m249",
 			"weapon_category_machinegun",
 			100,
-			Some((TOKEN_AMMOBOX, 55)),
+			Some((TOKEN_AMMOBOX, 116, 116)),
 		),
-		16 => meta("weapon_m4a1", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 41))),
-		17 => meta("weapon_mac10", "weapon_category_smg", 30, Some((TOKEN_CLIP, 30))),
-		19 => meta("weapon_p90", "weapon_category_smg", 50, Some((TOKEN_CLIP, 38))),
-		23 => meta_silenced("weapon_mp5sd", "weapon_category_smg", 30, Some((TOKEN_MAG, 35))),
-		24 => meta("weapon_ump45", "weapon_category_smg", 25, Some((TOKEN_CLIP, 35))),
+		16 => meta("weapon_m4a1", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 41, 41))),
+		17 => meta("weapon_mac10", "weapon_category_smg", 30, Some((TOKEN_CLIP, 43, 43))),
+		19 => meta("weapon_p90", "weapon_category_smg", 50, Some((TOKEN_CLIP, 49, 49))),
+		23 => meta_silenced("weapon_mp5sd", "weapon_category_smg", 30, Some((TOKEN_MAG, 66, 66))),
+		24 => meta("weapon_ump45", "weapon_category_smg", 25, Some((TOKEN_CLIP, 45, 45))),
 		25 => meta("weapon_xm1014", "weapon_category_shotgun", 7, None),
-		26 => meta("weapon_bizon", "weapon_category_smg", 64, Some((TOKEN_CLIP, 35))),
-		27 => meta("weapon_mag7", "weapon_category_shotgun", 5, Some((TOKEN_MAGAZINE, 32))),
+		26 => meta("weapon_bizon", "weapon_category_smg", 64, Some((TOKEN_CLIP, 47, 47))),
+		27 => meta(
+			"weapon_mag7",
+			"weapon_category_shotgun",
+			5,
+			Some((TOKEN_MAGAZINE, 41, 41)),
+		),
 		28 => meta(
 			"weapon_negev",
 			"weapon_category_machinegun",
 			150,
-			Some((TOKEN_AMMOBOX, 55)),
+			Some((TOKEN_AMMOBOX, 109, 109)),
 		),
 		29 => meta("weapon_sawedoff", "weapon_category_shotgun", 7, None),
-		30 => meta("weapon_tec9", "weapon_category_pistol", 18, Some((TOKEN_CLIP, 41))),
+		30 => meta("weapon_tec9", "weapon_category_pistol", 18, Some((TOKEN_CLIP, 41, 41))),
 		31 => meta("weapon_taser", "weapon_category_pistol", 1, None),
-		32 => meta("weapon_hkp2000", "weapon_category_pistol", 13, Some((TOKEN_CLIP, 30))),
-		33 => meta("weapon_mp7", "weapon_category_smg", 30, Some((TOKEN_CLIP, 32))),
-		34 => meta("weapon_mp9", "weapon_category_smg", 30, Some((TOKEN_CLIP, 28))),
+		32 => meta(
+			"weapon_hkp2000",
+			"weapon_category_pistol",
+			13,
+			Some((TOKEN_CLIP, 36, 38)),
+		),
+		33 => meta("weapon_mp7", "weapon_category_smg", 30, Some((TOKEN_CLIP, 34, 34))),
+		34 => meta("weapon_mp9", "weapon_category_smg", 30, Some((TOKEN_CLIP, 27, 27))),
 		35 => meta("weapon_nova", "weapon_category_shotgun", 8, None),
-		36 => meta("weapon_p250", "weapon_category_pistol", 13, Some((TOKEN_MAGAZINE, 37))),
-		38 => meta("weapon_scar20", "weapon_category_sniper", 20, Some((TOKEN_CLIP, 38))),
-		39 => meta("weapon_sg556", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 38))),
-		40 => meta("weapon_ssg08", "weapon_category_sniper", 10, Some((TOKEN_CLIP, 38))),
+		36 => meta(
+			"weapon_p250",
+			"weapon_category_pistol",
+			13,
+			Some((TOKEN_MAGAZINE, 37, 37)),
+		),
+		38 => meta(
+			"weapon_scar20",
+			"weapon_category_sniper",
+			20,
+			Some((TOKEN_CLIP, 36, 36)),
+		),
+		39 => meta("weapon_sg556", "weapon_category_rifle", 30, Some((TOKEN_CLIP, 39, 39))),
+		40 => meta("weapon_ssg08", "weapon_category_sniper", 10, Some((TOKEN_CLIP, 39, 39))),
 		42 => meta("weapon_knife", "weapon_category_knife", 0, None),
 		43 => meta("weapon_flashbang", "weapon_category_grenade", 0, None),
 		44 => meta("weapon_hegrenade", "weapon_category_grenade", 0, None),
@@ -145,15 +187,20 @@ fn meta_by_def(def: u32) -> Option<WeaponMeta> {
 			"weapon_m4a1_silencer",
 			"weapon_category_rifle",
 			20,
-			Some((TOKEN_CLIP, 41)),
+			Some((TOKEN_CLIP, 41, 41)),
 		),
 		61 => meta_silenced(
 			"weapon_usp_silencer",
 			"weapon_category_pistol",
 			12,
-			Some((TOKEN_CLIP, 30)),
+			Some((TOKEN_CLIP, 30, 30)),
 		),
-		63 => meta("weapon_cz75a", "weapon_category_pistol", 12, Some((TOKEN_MAGAZINE, 35))),
+		63 => meta(
+			"weapon_cz75a",
+			"weapon_category_pistol",
+			12,
+			Some((TOKEN_MAGAZINE, 36, 43)),
+		),
 		64 => meta("weapon_revolver", "weapon_category_pistol", 8, None),
 		500 => meta("weapon_bayonet", "weapon_category_knife", 0, None),
 		503 => meta("weapon_knife_css", "weapon_category_knife", 0, None),
@@ -400,6 +447,7 @@ pub(super) struct WeaponState {
 	pub(super) item_def: Option<u32>,
 	pub(super) clip1: i32,
 	pub(super) reserve_ammo: i32,
+	cz75_full_reserve: i32,
 	pub(super) in_reload: bool,
 	pub(super) silencer_on: Option<bool>,
 	pub(super) started_arming: bool,
@@ -417,7 +465,13 @@ pub(super) struct WeaponState {
 }
 
 impl WeaponState {
-	pub(super) fn new(class_id: u32, class_name: &str, base: &WeaponBaseline, syms: &Ag2Symbols) -> Self {
+	pub(super) fn new(
+		class_id: u32,
+		class_name: &str,
+		base: &WeaponBaseline,
+		cz75_full_reserve: i32,
+		syms: &Ag2Symbols,
+	) -> Self {
 		let meta = resolve_weapon_meta(class_name, base.item_def, base.silencer_on);
 		let weapon_type_sym = syms.get(meta.weapon_type).unwrap_or(syms.weapon_knife);
 		let weapon_cat_sym = category_symbol(meta.weapon_category, syms);
@@ -429,6 +483,7 @@ impl WeaponState {
 			item_def: base.item_def,
 			clip1: base.clip1.unwrap_or(0),
 			reserve_ammo: base.reserve_ammo.unwrap_or(0),
+			cz75_full_reserve,
 			in_reload: false,
 			silencer_on: base.silencer_on,
 			started_arming: false,
@@ -502,7 +557,6 @@ impl WeaponState {
 				_ => {}
 			}
 		}
-
 		if self.item_def != prev_def || self.silencer_on != prev_silencer {
 			self.refresh_meta(&wp.class_name, syms);
 		}
@@ -554,12 +608,7 @@ impl WeaponState {
 			let already_reloading = self.action.action == syms.action_reload && self.action.reload_stage == syms.empty;
 			if !already_reloading {
 				self.action.trigger(syms.action_reload, syms.empty, syms.empty, 5.0);
-				if !self.action.mag_dropped_this_reload
-					&& self.action.pending_mag_drop.is_none()
-					&& let Some((token, delay)) = self.meta.mag_drop
-				{
-					self.action.pending_mag_drop = Some((delay as f32 / TICK_RATE_HZ, token));
-				}
+				self.arm_mag_drop();
 			}
 		} else if self.is_active
 			&& ((self.meta.ammo_max > 0 && self.clip1 < prev_clip)
@@ -651,12 +700,8 @@ impl WeaponState {
 				let already_reloading =
 					self.action.action == syms.action_reload && self.action.reload_stage == syms.empty;
 				self.action.trigger(syms.action_reload, syms.empty, syms.empty, 5.0);
-				if !already_reloading
-					&& !self.action.mag_dropped_this_reload
-					&& self.action.pending_mag_drop.is_none()
-					&& let Some((token, delay)) = self.meta.mag_drop
-				{
-					self.action.pending_mag_drop = Some((delay as f32 / TICK_RATE_HZ, token));
+				if !already_reloading {
+					self.arm_mag_drop();
 				}
 			}
 			WPN_STATE_RELOAD_OUTRO => {
@@ -672,6 +717,26 @@ impl WeaponState {
 			_ => return false,
 		}
 		true
+	}
+
+	pub(super) fn cz75_front_mag_removed(&self) -> bool {
+		self.meta.weapon_type == "weapon_cz75a" && self.reserve_ammo < self.cz75_full_reserve
+	}
+
+	fn arm_mag_drop(&mut self) {
+		if !self.action.mag_dropped_this_reload
+			&& self.action.pending_mag_drop.is_none()
+			&& let Some((token, full, empty)) = self.meta.mag_drop
+		{
+			let (full, empty) = if self.cz75_front_mag_removed() {
+				CZ75_RELOAD2_MAG_DROP
+			} else {
+				(full, empty)
+			};
+			// The clip refills only near the reload's end, so it still reads 0 when an empty reload starts.
+			let delay = if self.clip1 == 0 { empty } else { full };
+			self.action.pending_mag_drop = Some((delay as f32 / TICK_RATE_HZ, token));
+		}
 	}
 
 	pub(super) fn advance_timers(&mut self, dt: f32, syms: &Ag2Symbols) {

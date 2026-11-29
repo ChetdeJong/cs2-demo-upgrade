@@ -348,7 +348,7 @@ pub(super) fn build_ag2_inputs(
 		inputs.set_float(c.weapon_ammo_reserve, w.reserve_ammo.max(0) as f32);
 		inputs.set_bool(c.weapon_is_silenced, w.silencer_on.unwrap_or(w.meta.default_silenced));
 		inputs.set_float(c.weapon_ironsight_amount, if pawn.is_scoped { 1.0 } else { 0.0 });
-		let extra_info = if w.meta.weapon_type == "weapon_cz75a" && w.reserve_ammo == 0 {
+		let extra_info = if w.cz75_front_mag_removed() {
 			syms.weapon_cz75_front_mag_removed
 		} else {
 			syms.empty

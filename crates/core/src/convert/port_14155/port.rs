@@ -259,7 +259,7 @@ impl<'a> Port14155<'a> {
 		let mesh_groups = resource::load_body_group_map(&assets::mesh_groups_14155()?)?;
 		let pawn_appearance = PawnAppearanceTracker::new(&target.schema, &target.named, mesh_groups);
 		let pawn_paths = PawnPaths::resolve(&target.schema, &target.named)?;
-		let ag2_tracker = Ag2Tracker::new(&target.schema, &target.named)?;
+		let ag2_tracker = Ag2Tracker::new(&target.schema, &target.named, crate::demo::patch_version(src)?)?;
 		let has_dropped_classes = (0..source_schema.classes.len() as u32).any(|c| mapper.map_class_opt(c).is_none());
 		let last_sign_on_create = find_last_sign_on_create(src)?;
 
