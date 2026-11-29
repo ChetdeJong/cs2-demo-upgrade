@@ -357,8 +357,8 @@ pub(super) fn build_ag2_inputs(
 		inputs.set_bool(c.weapon_is_legacy_model, false);
 		inputs.set_bool(c.attack_is_final_bullets, w.meta.ammo_max > 0 && w.clip1 <= 2);
 
-		// Real weapon actions interrupt an in-progress deploy; otherwise deploy runs to completion.
-		let wpn_has_other_action = w.action.action != syms.action_idle;
+		let wpn_has_other_action =
+			w.action.action != syms.action_idle && !(pawn.deploying && w.action.action == syms.action_inspect);
 		if wpn_has_other_action {
 			pawn.deploying = false;
 			pawn.deploy_just_started = false;

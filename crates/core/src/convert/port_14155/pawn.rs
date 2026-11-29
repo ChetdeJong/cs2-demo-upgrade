@@ -258,7 +258,6 @@ pub(super) struct PawnState {
 	pub(super) drop_state: Option<(f32, f32)>,
 	last_ag2_action: SymbolId,
 	last_ag2_weapon_type: SymbolId,
-	last_ag2_weapon_cat: SymbolId,
 	pub(super) prev_move_type_id: Option<SymbolId>,
 	pub(super) loco_history: [([f32; 2], f32); 8],
 	pub(super) loco_hist_len: usize,
@@ -327,7 +326,6 @@ impl PawnState {
 			drop_state: None,
 			last_ag2_action: syms.action_idle,
 			last_ag2_weapon_type: syms.weapon_knife,
-			last_ag2_weapon_cat: syms.weapon_category_knife,
 			prev_move_type_id: None,
 			loco_history: [([0.0, 0.0], 0.0); 8],
 			loco_hist_len: 0,
@@ -498,17 +496,31 @@ impl PawnState {
 				self.deploy_just_started = true;
 			}
 		}
+		let state_driven = active_wpn.as_deref().is_some_and(|w| w.reports_anim_state);
+
+		if let Some(w) = active_wpn.as_deref_mut()
+			&& std::mem::take(&mut w.deploy_end_this_tick)
+		{
+			self.deploying = false;
+			self.deploy_just_started = false;
+		}
 
 		let (mut inputs, action_sym, action_started, weapon_type_sym, weapon_cat_sym, in_place_fire) =
 			build_ag2_inputs(self, active_wpn.as_deref(), syms, dt);
 
+		if self.instance.epoch == 0 && action_sym == syms.action_deploy {
+			inputs.set_id(syms.ctrl.action, syms.action_idle);
+			inputs.set_bool(syms.ctrl.action_reset, false);
+			let _ = self.instance.step(bundle, syms, &inputs, 0.0)?;
+			inputs.set_id(syms.ctrl.action, action_sym);
+			inputs.set_bool(syms.ctrl.action_reset, action_started);
+		}
+
 		// Re-entering the same action (quick-switch deploy or repeated shot) requires a zero-time idle tick.
 		if action_started && action_sym != syms.action_idle && self.last_ag2_action == action_sym && !in_place_fire {
-			let prev_wt = self.last_ag2_weapon_type;
-			let prev_wc = self.last_ag2_weapon_cat;
-			if prev_wt != weapon_type_sym {
-				inputs.set_id(syms.ctrl.weapon_type, prev_wt);
-				inputs.set_id(syms.ctrl.weapon_category, prev_wc);
+			inputs.set_id(syms.ctrl.weapon_type, self.last_ag2_weapon_type);
+			if action_sym == syms.action_deploy {
+				inputs.set_id(syms.ctrl.weapon_category, syms.empty);
 			}
 			inputs.set_id(syms.ctrl.action, syms.action_idle);
 			let _ = self.instance.step(bundle, syms, &inputs, 0.0)?;
@@ -518,7 +530,6 @@ impl PawnState {
 		}
 		self.last_ag2_action = action_sym;
 		self.last_ag2_weapon_type = weapon_type_sym;
-		self.last_ag2_weapon_cat = weapon_cat_sym;
 
 		let t_eval = Timer::start();
 		let output = self.instance.step(bundle, syms, &inputs, dt)?;
@@ -527,8 +538,9 @@ impl PawnState {
 			let just_started = self.deploy_just_started;
 			self.deploy_ticks = self.deploy_ticks.saturating_add(1);
 			self.deploy_just_started = false;
-			if (!just_started && clip_kind_finished(output.recipe.as_ref(), syms, ClipKind::Draw))
-				|| self.deploy_ticks >= DEPLOY_MAX_TICKS
+			if !state_driven
+				&& ((!just_started && clip_kind_finished(output.recipe.as_ref(), syms, ClipKind::Draw))
+					|| self.deploy_ticks >= DEPLOY_MAX_TICKS)
 			{
 				self.deploying = false;
 			}

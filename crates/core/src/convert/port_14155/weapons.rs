@@ -456,6 +456,8 @@ pub(super) struct WeaponState {
 	last_shot_time: f32,
 	anim_state_this_tick: Option<u32>,
 	pub(super) deploy_state_this_tick: bool,
+	pub(super) deploy_end_this_tick: bool,
+	pub(super) reports_anim_state: bool,
 	pub(super) action: WeaponAction,
 	pub(super) deploy_tick: Option<u32>,
 	pub(super) is_active: bool,
@@ -492,6 +494,8 @@ impl WeaponState {
 			last_shot_time: 0.0,
 			anim_state_this_tick: None,
 			deploy_state_this_tick: false,
+			deploy_end_this_tick: false,
+			reports_anim_state: false,
 			action: WeaponAction::idle(syms),
 			deploy_tick: None,
 			is_active: false,
@@ -517,6 +521,7 @@ impl WeaponState {
 	) -> Result<()> {
 		self.anim_state_this_tick = None;
 		self.deploy_state_this_tick = false;
+		self.deploy_end_this_tick = false;
 		let prev_clip = self.clip1;
 		let prev_reload = self.in_reload;
 		let prev_def = self.item_def;
@@ -560,6 +565,9 @@ impl WeaponState {
 		if self.item_def != prev_def || self.silencer_on != prev_silencer {
 			self.refresh_meta(&wp.class_name, syms);
 		}
+		self.reports_anim_state |= self.anim_state_this_tick.is_some();
+		self.deploy_end_this_tick =
+			matches!(self.anim_state_this_tick, Some(s) if s != WPN_STATE_DEPLOY && s != WPN_STATE_INSPECT);
 		if let Some(state_code) = self.anim_state_this_tick
 			&& (!is_create || state_code != WPN_STATE_DEPLOY)
 			&& self.apply_anim_state(state_code, prev_silencer, syms)
@@ -741,6 +749,7 @@ impl WeaponState {
 
 	pub(super) fn advance_timers(&mut self, dt: f32, syms: &Ag2Symbols) {
 		self.anim_state_this_tick = None;
+		self.deploy_end_this_tick = false;
 		self.action.reset_this_tick = false;
 		if let Some((rem, _)) = &mut self.action.pending_mag_drop {
 			*rem -= dt;
