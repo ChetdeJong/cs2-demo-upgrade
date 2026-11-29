@@ -8,10 +8,12 @@ use io_ops::{
 	OverwriteChoice, PartialFile, collect_batch_jobs, confirm_batch, confirm_single_overwrite, default_output_path,
 	ensure_distinct_output, map_file, pause_if_standalone_console,
 };
-use std::io::BufWriter;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
+
+const BATCH_LIST_LIMIT: usize = 20;
 
 const VERSION: &str = concat!(
 	env!("CARGO_PKG_VERSION"),
@@ -32,15 +34,15 @@ struct Cli {
 	#[command(subcommand)]
 	command: Option<Command>,
 
-	/// Demo file or folder containing demos
+	/// Demo file(s) or folder(s) containing demos
 	#[arg(value_name = "DEMO_OR_DIR")]
-	input: Option<PathBuf>,
+	inputs: Vec<PathBuf>,
 
-	/// Output file (for a single demo) or output folder (for a folder input)
+	/// Output file (for a single demo) or output folder (for batch input)
 	#[arg(short = 'o', long = "output", value_name = "OUT")]
 	output: Option<PathBuf>,
 
-	/// Include subfolders when input is a folder
+	/// Include subfolders when an input is a folder
 	#[arg(short = 'r', long)]
 	recursive: bool,
 
@@ -350,20 +352,41 @@ fn run_single(input_path: &Path, cli: &Cli) -> Result<()> {
 	Ok(())
 }
 
-fn run_batch(input_dir: &Path, cli: &Cli) -> Result<()> {
-	let mut jobs = collect_batch_jobs(input_dir, cli.output.as_deref(), cli.recursive)?;
+fn run_batch(inputs: &[PathBuf], cli: &Cli) -> Result<()> {
+	let has_dir = inputs.iter().any(|p| p.is_dir());
+	if cli.recursive && !has_dir {
+		bail!("--recursive (-r) only applies when an input is a folder");
+	}
+	let mut jobs = collect_batch_jobs(inputs, cli.output.as_deref(), cli.recursive)?;
 	if jobs.is_empty() {
-		println!("No demos found in {}", input_dir.display());
+		if inputs.len() == 1 {
+			println!("No demos found in {}", inputs[0].display());
+		} else {
+			println!("No demos found.");
+		}
 		return Ok(());
 	}
 
 	let total_found = jobs.len();
 	let existing_count = jobs.iter().filter(|j| j.output.exists()).count();
-	println!(
-		"Found {total_found} demo(s) in {}{}",
-		input_dir.display(),
-		if cli.recursive { " (recursive)" } else { "" }
-	);
+	let single_dir = (inputs.len() == 1 && inputs[0].is_dir()).then_some(inputs[0].as_path());
+	if let Some(dir) = single_dir {
+		println!(
+			"Found {total_found} demo(s) in {}{}",
+			dir.display(),
+			if cli.recursive { " (recursive)" } else { "" }
+		);
+	} else {
+		println!("Found {total_found} demo(s)");
+	}
+	if total_found <= BATCH_LIST_LIMIT {
+		for job in &jobs {
+			let shown = single_dir
+				.and_then(|dir| job.input.strip_prefix(dir).ok())
+				.unwrap_or(&job.input);
+			println!("  {}", shown.display());
+		}
+	}
 
 	let mut skipped = 0usize;
 	match confirm_batch(total_found, existing_count, cli.force)? {
@@ -401,6 +424,9 @@ fn run_batch(input_dir: &Path, cli: &Cli) -> Result<()> {
 	} else {
 		1
 	};
+
+	println!("Converting {to_run} demo(s)...");
+	let _ = std::io::stdout().flush();
 
 	if batch_workers == 1 {
 		for (i, job) in jobs.iter().enumerate() {
@@ -469,33 +495,39 @@ fn run_batch(input_dir: &Path, cli: &Cli) -> Result<()> {
 	Ok(())
 }
 
-fn run() -> Result<()> {
-	let cli = Cli::parse();
-
+fn run(cli: Cli) -> Result<()> {
 	if let Some(Command::Verify { demo }) = cli.command {
 		return run_verify(&demo);
 	}
 
-	let Some(input_path) = cli.input.clone() else {
-		bail!("no demo or folder specified; pass <DEMO_OR_DIR> or `verify <DEMO>`");
-	};
-	if !input_path.exists() {
-		bail!("input path does not exist: {}", input_path.display());
+	if cli.inputs.is_empty() {
+		bail!("no demo or folder specified; pass <DEMO_OR_DIR>... or `verify <DEMO>`");
+	}
+	for path in &cli.inputs {
+		if !path.exists() {
+			bail!("input path does not exist: {}", path.display());
+		}
 	}
 
-	if input_path.is_dir() {
-		run_batch(&input_path, &cli)
+	if cli.inputs.len() == 1 && !cli.inputs[0].is_dir() {
+		run_single(&cli.inputs[0], &cli)
 	} else {
-		run_single(&input_path, &cli)
+		run_batch(&cli.inputs, &cli)
 	}
 }
 
 fn main() -> ExitCode {
-	let code = match run() {
-		Ok(()) => ExitCode::SUCCESS,
+	let code = match Cli::try_parse() {
+		Ok(cli) => match run(cli) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(err) => {
+				eprintln!("Error: {err:?}");
+				ExitCode::FAILURE
+			}
+		},
 		Err(err) => {
-			eprintln!("Error: {err:?}");
-			ExitCode::FAILURE
+			let _ = err.print();
+			ExitCode::from(err.exit_code().clamp(0, 255) as u8)
 		}
 	};
 	pause_if_standalone_console();

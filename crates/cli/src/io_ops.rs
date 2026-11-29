@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use memmap2::Mmap;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write};
@@ -132,7 +133,7 @@ fn collect_demos_in_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> 
 }
 
 pub(crate) fn collect_batch_jobs(
-	input_dir: &Path,
+	inputs: &[PathBuf],
 	output_dir: Option<&Path>,
 	recursive: bool,
 ) -> Result<Vec<BatchJob>> {
@@ -140,29 +141,56 @@ pub(crate) fn collect_batch_jobs(
 		let looks_like_demo = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("dem"));
 		if (out.exists() && !out.is_dir()) || looks_like_demo {
 			bail!(
-				"output path must be a directory when input is a folder: {}",
+				"output path must be a directory for batch conversion: {}",
 				out.display()
 			);
 		}
 	}
 
-	let mut inputs = Vec::new();
-	collect_demos_in_dir(input_dir, recursive, &mut inputs)?;
-
-	let mut jobs = Vec::with_capacity(inputs.len());
+	let mut jobs = Vec::new();
 	for input in inputs {
-		let output = match output_dir {
-			Some(out_root) => {
-				let rel = input
-					.strip_prefix(input_dir)
-					.with_context(|| format!("compute relative path for {}", input.display()))?;
-				let dest = out_root.join(rel);
-				default_output_path(&dest)
+		if input.is_dir() {
+			let mut dir_inputs = Vec::new();
+			collect_demos_in_dir(input, recursive, &mut dir_inputs)?;
+			for demo_path in dir_inputs {
+				let output = match output_dir {
+					Some(out_root) => {
+						let rel = demo_path
+							.strip_prefix(input)
+							.with_context(|| format!("compute relative path for {}", demo_path.display()))?;
+						default_output_path(&out_root.join(rel))
+					}
+					None => default_output_path(&demo_path),
+				};
+				ensure_distinct_output(&demo_path, &output)?;
+				jobs.push(BatchJob {
+					input: demo_path,
+					output,
+				});
 			}
-			None => default_output_path(&input),
-		};
-		ensure_distinct_output(&input, &output)?;
-		jobs.push(BatchJob { input, output });
+		} else {
+			let output = match output_dir {
+				Some(out_root) => {
+					let file_name = input
+						.file_name()
+						.with_context(|| format!("missing file name: {}", input.display()))?;
+					default_output_path(&out_root.join(file_name))
+				}
+				None => default_output_path(input),
+			};
+			ensure_distinct_output(input, &output)?;
+			jobs.push(BatchJob {
+				input: input.clone(),
+				output,
+			});
+		}
+	}
+
+	let mut seen_outputs = HashSet::with_capacity(jobs.len());
+	for job in &jobs {
+		if !seen_outputs.insert(job.output.clone()) {
+			bail!("duplicate output path in batch: {}", job.output.display());
+		}
 	}
 	Ok(jobs)
 }
@@ -185,8 +213,8 @@ pub(crate) fn confirm_single_overwrite(out_path: &Path, force: bool) -> Result<b
 			out_path.display()
 		);
 	}
-	let answer = read_prompt_line(&format!("Output exists: {}. Overwrite? [y/N]: ", out_path.display()))?;
-	Ok(matches!(answer.as_str(), "y" | "yes"))
+	let answer = read_prompt_line(&format!("Output exists: {}. Overwrite? [Y/n]: ", out_path.display()))?;
+	Ok(matches!(answer.as_str(), "" | "y" | "yes"))
 }
 
 pub(crate) fn confirm_batch(total: usize, existing: usize, force: bool) -> Result<OverwriteChoice> {
@@ -198,10 +226,10 @@ pub(crate) fn confirm_batch(total: usize, existing: usize, force: bool) -> Resul
 			bail!("{existing} of {total} output file(s) already exist (pass --force to overwrite)");
 		}
 		let answer = read_prompt_line(&format!(
-			"{existing} of {total} output file(s) already exist. [o]verwrite all / [s]kip existing / [a]bort: "
+			"{existing} of {total} output file(s) already exist. [O]verwrite all / [s]kip existing / [a]bort: "
 		))?;
 		return Ok(match answer.as_str() {
-			"o" | "overwrite" | "overwrite all" => OverwriteChoice::OverwriteAll,
+			"" | "o" | "overwrite" | "overwrite all" | "y" | "yes" => OverwriteChoice::OverwriteAll,
 			"s" | "skip" | "skip existing" => OverwriteChoice::SkipExisting,
 			_ => OverwriteChoice::Abort,
 		});
@@ -209,8 +237,8 @@ pub(crate) fn confirm_batch(total: usize, existing: usize, force: bool) -> Resul
 	if !io::stdin().is_terminal() {
 		return Ok(OverwriteChoice::OverwriteAll);
 	}
-	let answer = read_prompt_line(&format!("Convert {total} demo(s)? [y/N]: "))?;
-	if matches!(answer.as_str(), "y" | "yes") {
+	let answer = read_prompt_line(&format!("Convert {total} demo(s)? [Y/n]: "))?;
+	if matches!(answer.as_str(), "" | "y" | "yes") {
 		Ok(OverwriteChoice::OverwriteAll)
 	} else {
 		Ok(OverwriteChoice::Abort)
