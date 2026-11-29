@@ -569,7 +569,11 @@ impl WeaponState {
 		self.deploy_end_this_tick =
 			matches!(self.anim_state_this_tick, Some(s) if s != WPN_STATE_DEPLOY && s != WPN_STATE_INSPECT);
 		if let Some(state_code) = self.anim_state_this_tick
-			&& (!is_create || state_code != WPN_STATE_DEPLOY)
+			&& !(is_create
+				&& matches!(
+					state_code,
+					WPN_STATE_DEPLOY | WPN_STATE_SHOOT | WPN_STATE_SHOOT_SECONDARY | WPN_STATE_SHOOT_CHARGE
+				))
 			&& self.apply_anim_state(state_code, prev_silencer, syms)
 		{
 			return Ok(());
