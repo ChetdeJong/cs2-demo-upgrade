@@ -507,6 +507,7 @@ impl WeaponState {
 			self.refresh_meta(&wp.class_name, syms);
 		}
 		if let Some(state_code) = self.anim_state_this_tick
+			&& (!is_create || state_code != WPN_STATE_DEPLOY)
 			&& self.apply_anim_state(state_code, prev_silencer, syms)
 		{
 			return Ok(());

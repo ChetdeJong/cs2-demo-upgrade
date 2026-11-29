@@ -64,6 +64,81 @@ fn compass_8_dir(fwd: f32, left: f32, syms: &Ag2Symbols) -> SymbolId {
 	}
 }
 
+const TEAM_CT: u8 = 3;
+const DROP_SMOOTH_SECS: f32 = 0.08;
+const DROP_NEUTRAL: f32 = 128.0;
+const DROP_CROUCH_SLOPE: f32 = -79.0;
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+	a + (b - a) * t
+}
+
+fn weapon_max_speed(item: u32) -> f32 {
+	match item {
+		1 | 19 | 24 | 30 | 40 => 230.0,
+		7 | 11 | 13 | 25 | 38 => 215.0,
+		8 | 10 | 31 | 33 | 35 | 64 => 220.0,
+		9 => 200.0,
+		14 => 195.0,
+		16 | 27 | 60 => 225.0,
+		23 => 235.0,
+		28 => 150.0,
+		29 | 39 => 210.0,
+		43..=48 => 245.0,
+		49 | 57 => 250.0,
+		_ => 240.0,
+	}
+}
+
+// Critically damped spring (Game Programming Gems 4); seeds at `target` on first tick.
+fn smooth_damp(state: &mut Option<(f32, f32)>, target: f32, smooth_time: f32, dt: f32) -> f32 {
+	let (value, vel) = state.unwrap_or((target, 0.0));
+	let omega = 2.0 / smooth_time;
+	let x = omega * dt;
+	let decay = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+	let delta = value - target;
+	let temp = (vel + omega * delta) * dt;
+	let next_vel = (vel - omega * temp) * decay;
+	let next_val = target + (delta + temp) * decay;
+	*state = Some((next_val, next_vel));
+	next_val
+}
+
+// Steady-state AimCS weapon_drop bytes measured from native 1.41.5.5 demos (128 = level):
+// CT rests at 128 (+76 at full speed); T rests at 128 (+31) except AK-47/Galil/SG 553 at 210 (+32);
+// crouched weapons rest at 128 and rise while moving (-79); knives stay at 128.
+fn step_weapon_drop(pawn: &mut PawnState, weapon: Option<&WeaponState>, syms: &Ag2Symbols, speed: f32, dt: f32) -> f32 {
+	let byte = match weapon {
+		None => {
+			pawn.drop_state = None;
+			DROP_NEUTRAL
+		}
+		Some(w) => {
+			let item = w.item_def.unwrap_or(0);
+			let speed_ratio = smooth_damp(
+				&mut pawn.drop_state,
+				speed / weapon_max_speed(item),
+				DROP_SMOOTH_SECS,
+				dt,
+			);
+			if w.weapon_cat_sym == syms.weapon_category_knife {
+				DROP_NEUTRAL
+			} else {
+				let (stand_rest, stand_slope) = match (pawn.team, item) {
+					(TEAM_CT, _) => (DROP_NEUTRAL, 76.0),
+					(_, 7 | 13 | 39) => (210.0, 32.0), // AK-47, Galil AR, SG 553
+					_ => (DROP_NEUTRAL, 31.0),
+				};
+				let stand_drop = stand_rest + stand_slope * speed_ratio;
+				let crouch_drop = DROP_NEUTRAL + DROP_CROUCH_SLOPE * speed_ratio;
+				lerp(stand_drop, crouch_drop, pawn.duck_amount.clamp(0.0, 1.0))
+			}
+		}
+	};
+	// Map 0..=255 AimCS byte into the [-1, 1] `weapon_drop_amount` control parameter range.
+	(byte.clamp(0.0, 255.0) / 255.0) * 2.0 - 1.0
+}
+
 pub(super) fn build_ag2_inputs(
 	pawn: &mut PawnState,
 	weapon: Option<&WeaponState>,
@@ -253,6 +328,11 @@ pub(super) fn build_ag2_inputs(
 	inputs.set_bool(c.flinch_body_restart, pawn.flinch_body_restart);
 	inputs.set_bool(c.flinch_is_on_fire, pawn.flinch_fire_timer > 0.0);
 
+	inputs.set_float(
+		c.weapon_drop_amount,
+		step_weapon_drop(pawn, weapon, syms, speed_horiz, dt),
+	);
+
 	let (action_sym, action_started, weapon_type_sym, weapon_cat_sym, in_place_fire) = if let Some(w) = weapon {
 		inputs.set_id(c.weapon_type, w.weapon_type_sym);
 		inputs.set_id(c.weapon_category, w.weapon_cat_sym);
@@ -276,7 +356,6 @@ pub(super) fn build_ag2_inputs(
 		inputs.set_id(c.weapon_extra_info, extra_info);
 		inputs.set_bool(c.weapon_is_legacy_model, false);
 		inputs.set_bool(c.attack_is_final_bullets, w.meta.ammo_max > 0 && w.clip1 <= 2);
-		inputs.set_float(c.weapon_drop_amount, if pawn.is_defusing { 1.0 } else { 0.0 });
 
 		// Real weapon actions interrupt an in-progress deploy; otherwise deploy runs to completion.
 		let wpn_has_other_action = w.action.action != syms.action_idle;
@@ -315,7 +394,6 @@ pub(super) fn build_ag2_inputs(
 	} else {
 		inputs.set_id(c.weapon_type, syms.weapon_knife);
 		inputs.set_id(c.weapon_category, syms.weapon_category_knife);
-		inputs.set_float(c.weapon_drop_amount, if pawn.is_defusing { 1.0 } else { 0.0 });
 		(
 			syms.action_idle,
 			false,

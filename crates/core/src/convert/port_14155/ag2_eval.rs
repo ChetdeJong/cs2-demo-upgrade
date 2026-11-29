@@ -606,11 +606,9 @@ impl<'a> EvalEnv<'a> {
 				let defusing = self.eval_bool(rt, graph_idx, *is_defusing, mods.exiting, depth + 1)?;
 				let crouch = self.eval_float(rt, graph_idx, *crouch_weight, mods.exiting, depth + 1)?;
 
-				let is_knife = cat_sym == self.syms.weapon_category_knife || self.syms.is_knife_type(type_sym);
 				let disable_hand_ik = rt
 					.arena
 					.event_contains(child_pose.events, self.syms.wpn_disable_hand_ik)
-					|| is_knife
 					|| defusing;
 				let hand_ik_target = if disable_hand_ik { 0.0 } else { 1.0 };
 

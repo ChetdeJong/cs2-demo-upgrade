@@ -37,6 +37,7 @@ fn step_toward(v: f32, to: f32, rate: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct PawnDecoders {
 	life_state: Decoder,
+	team: Decoder,
 	flags: Decoder,
 	move_type: Decoder,
 	eye_angles: Decoder,
@@ -62,6 +63,7 @@ struct PawnDecoders {
 pub(super) struct PawnPaths {
 	pub(super) pawn_class: u32,
 	pub(super) life_state: Path,
+	pub(super) team: Path,
 	pub(super) flags: Path,
 	pub(super) move_type: Path,
 	eye_angles: Path,
@@ -129,6 +131,7 @@ impl PawnPaths {
 		field_ops::check_fixed(schema, pawn_class, &ser_context_iter, &Bits::zigzag(1), Value::I32(1))?;
 
 		let life_state = req(&["m_lifeState"])?;
+		let team = req(&["m_iTeamNum"])?;
 		let flags = req(&["m_fFlags"])?;
 		let move_type = req(&["m_MoveType"])?;
 		let eye_angles = req(&["m_angEyeAngles"])?;
@@ -151,6 +154,7 @@ impl PawnPaths {
 		let dec_of = |p: &Path| schema.decoder(pawn_class, p);
 		let dec = PawnDecoders {
 			life_state: dec_of(&life_state)?,
+			team: dec_of(&team)?,
 			flags: dec_of(&flags)?,
 			move_type: dec_of(&move_type)?,
 			eye_angles: dec_of(&eye_angles)?,
@@ -175,6 +179,7 @@ impl PawnPaths {
 		Ok(Self {
 			pawn_class,
 			life_state,
+			team,
 			flags,
 			move_type,
 			eye_angles,
@@ -211,6 +216,7 @@ impl PawnPaths {
 #[derive(Clone, Default)]
 pub(super) struct PawnBaseline {
 	pub(super) life_state: u32,
+	pub(super) team: u8,
 	pub(super) flags: u32,
 	pub(super) move_type: u64,
 	pub(super) duck_amount: f32,
@@ -224,6 +230,7 @@ pub(super) struct PawnBaseline {
 
 pub(super) struct PawnState {
 	pub(super) life_state: u32,
+	pub(super) team: u8,
 	pub(super) flags: u32,
 	pub(super) move_type: u64,
 	pub(super) eye_pitch: f32,
@@ -248,6 +255,7 @@ pub(super) struct PawnState {
 	pub(super) deploying: bool,
 	pub(super) deploy_just_started: bool,
 	deploy_ticks: u32,
+	pub(super) drop_state: Option<(f32, f32)>,
 	last_ag2_action: SymbolId,
 	last_ag2_weapon_type: SymbolId,
 	last_ag2_weapon_cat: SymbolId,
@@ -289,6 +297,7 @@ impl PawnState {
 		let raw_handle = base.active_weapon_handle;
 		Self {
 			life_state: base.life_state,
+			team: base.team,
 			flags: base.flags,
 			move_type: base.move_type,
 			eye_pitch: 0.0,
@@ -315,6 +324,7 @@ impl PawnState {
 			deploying: false,
 			deploy_just_started: false,
 			deploy_ticks: 0,
+			drop_state: None,
 			last_ag2_action: syms.action_idle,
 			last_ag2_weapon_type: syms.weapon_knife,
 			last_ag2_weapon_cat: syms.weapon_category_knife,
@@ -471,6 +481,7 @@ impl PawnState {
 				self.reset_loco(syms);
 				self.deploying = false;
 				self.deploy_just_started = false;
+				self.drop_state = None;
 			}
 		}
 		self.prev_origin = cur_origin;
@@ -481,7 +492,7 @@ impl PawnState {
 			&& w.deploy_state_this_tick
 		{
 			w.deploy_state_this_tick = false;
-			if !self.deploying && w.action.action == syms.action_idle {
+			if !is_create && !self.deploying && w.action.action == syms.action_idle {
 				self.deploying = true;
 				self.deploy_ticks = 0;
 				self.deploy_just_started = true;
@@ -577,6 +588,7 @@ impl PawnState {
 		for f in fields {
 			match f.path {
 				p if p == pp.life_state => self.life_state = decode_u32_with(d.life_state, schema, &f.value)?,
+				p if p == pp.team => self.team = decode_u32_with(d.team, schema, &f.value)? as u8,
 				p if p == pp.flags => self.flags = decode_u32_with(d.flags, schema, &f.value)?,
 				p if p == pp.move_type => self.move_type = decode_u64_with(d.move_type, schema, &f.value)?,
 				p if p == pp.eye_angles => {
@@ -671,6 +683,7 @@ impl PawnState {
 		self.deploying = false;
 		self.deploy_just_started = false;
 		self.deploy_ticks = 0;
+		self.drop_state = None;
 		self.last_ag2_action = syms.action_idle;
 		self.origin_init = false;
 		self.reset_loco(syms);

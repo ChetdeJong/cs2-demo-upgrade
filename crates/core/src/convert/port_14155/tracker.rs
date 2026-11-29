@@ -96,6 +96,7 @@ impl Ag2Tracker {
 			for f in fields {
 				match f.path {
 					p if p == pp.life_state => base.life_state = field_ops::decode_u32(schema, class_id, &p, &f.value)?,
+					p if p == pp.team => base.team = field_ops::decode_u32(schema, class_id, &p, &f.value)? as u8,
 					p if p == pp.flags => base.flags = field_ops::decode_u32(schema, class_id, &p, &f.value)?,
 					p if p == pp.move_type => base.move_type = field_ops::decode_u64(schema, class_id, &p, &f.value)?,
 					p if p == pp.duck_amount => {
