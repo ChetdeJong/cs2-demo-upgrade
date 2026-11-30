@@ -97,6 +97,37 @@ pub(crate) fn frame_header(out: &mut Vec<u8>, cmd: u32, compressed: bool, tick: 
 	write_varint(out, size as u64);
 }
 
+pub(crate) fn parse_file_header(data: &[u8]) -> Result<(u32, u32)> {
+	ensure!(data.len() >= HEADER_LEN, "file too small to be a CS2 demo");
+	if &data[..8] != MAGIC {
+		bail!("not a PBDEMS2 demo (magic {:02x?})", &data[..8]);
+	}
+	let file_info_offset = u32::from_le_bytes(data[8..12].try_into().unwrap());
+	let spawn_groups_offset = u32::from_le_bytes(data[12..16].try_into().unwrap());
+	Ok((file_info_offset, spawn_groups_offset))
+}
+
+pub(crate) fn read_frame(data: &[u8], start: usize, index: usize) -> Option<(Frame<'_>, usize)> {
+	let mut pos = start;
+	let raw_cmd = u32::try_from(read_varint(data, &mut pos)?).ok()?;
+	let tick = u32::try_from(read_varint(data, &mut pos)?).ok()?;
+	let size = usize::try_from(read_varint(data, &mut pos)?).ok()?;
+	if data.len().checked_sub(pos)? < size {
+		return None;
+	}
+	let end = pos + size;
+	let frame = Frame {
+		index,
+		offset: start,
+		cmd: raw_cmd & !cmd::COMPRESSED,
+		compressed: raw_cmd & cmd::COMPRESSED != 0,
+		tick,
+		bytes: &data[start..end],
+		payload: &data[pos..end],
+	};
+	Some((frame, end))
+}
+
 pub struct Demo<'a> {
 	pub file_info_offset: u32,
 	pub spawn_groups_offset: u32,
@@ -107,40 +138,15 @@ pub struct Demo<'a> {
 
 impl<'a> Demo<'a> {
 	pub fn parse(data: &'a [u8]) -> Result<Self> {
-		ensure!(data.len() >= HEADER_LEN, "file too small to be a CS2 demo");
-		if &data[..8] != MAGIC {
-			bail!("not a PBDEMS2 demo (magic {:02x?})", &data[..8]);
-		}
-
-		let file_info_offset = u32::from_le_bytes(data[8..12].try_into().unwrap());
-		let spawn_groups_offset = u32::from_le_bytes(data[12..16].try_into().unwrap());
+		let (file_info_offset, spawn_groups_offset) = parse_file_header(data)?;
 
 		let mut frames = Vec::new();
 		let mut pos = HEADER_LEN;
 		while pos < data.len() {
-			let start = pos;
-			let header = (|| {
-				let raw_cmd = u32::try_from(read_varint(data, &mut pos)?).ok()?;
-				let tick = u32::try_from(read_varint(data, &mut pos)?).ok()?;
-				let size = usize::try_from(read_varint(data, &mut pos)?).ok()?;
-				(data.len() - pos >= size).then_some((raw_cmd, tick, size))
-			})();
-
-			let Some((raw_cmd, tick, size)) = header else {
-				pos = start;
+			let Some((frame, end)) = read_frame(data, pos, frames.len()) else {
 				break;
 			};
-
-			let end = pos + size;
-			frames.push(Frame {
-				index: frames.len(),
-				offset: start,
-				cmd: raw_cmd & !cmd::COMPRESSED,
-				compressed: raw_cmd & cmd::COMPRESSED != 0,
-				tick,
-				bytes: &data[start..end],
-				payload: &data[pos..end],
-			});
+			frames.push(frame);
 			pos = end;
 		}
 

@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 
 pub mod bits;
 pub mod frame;
+pub mod info;
 pub mod netmsg;
 pub mod packet;
 pub mod pb;
@@ -10,6 +11,7 @@ pub mod verify;
 pub mod writer;
 
 pub use frame::{Demo, Frame, cmd};
+pub use info::{DemoHeaderInfo, DemoTrailerInfo};
 pub use netmsg::{NetMessage, Stream};
 pub use writer::DemoWriter;
 

@@ -24,7 +24,7 @@ pub mod string_tables;
 #[cfg(all(feature = "pack-assets", feature = "bench-timings"))]
 pub use bench::{BenchTimings, StageTimings};
 #[cfg(feature = "pack-assets")]
-pub use pipeline::{UpgradeReport, upgrade};
+pub use pipeline::{TARGET_PATCH, UpgradeReport, is_supported_patch, upgrade};
 #[cfg(feature = "pack-assets")]
 pub use port_14155::check_output;
 #[cfg(feature = "pack-assets")]

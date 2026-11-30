@@ -14,7 +14,11 @@ use std::io::{Seek, Write};
 use std::ops::RangeInclusive;
 
 const SUPPORTED_PATCHES: RangeInclusive<i32> = port_14089::SOURCE_FIRST..=port_14155::SOURCE_LAST;
-const TARGET_PATCH: u32 = port_14155::TARGET_PATCH;
+pub const TARGET_PATCH: u32 = port_14155::TARGET_PATCH;
+
+pub fn is_supported_patch(patch: i32) -> bool {
+	SUPPORTED_PATCHES.contains(&patch)
+}
 
 #[derive(Debug)]
 pub struct UpgradeReport {

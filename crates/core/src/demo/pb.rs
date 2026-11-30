@@ -162,6 +162,10 @@ pub fn get_varint(bytes: &[u8], number: u32) -> Result<Option<u64>> {
 	Ok(last_field(bytes, number)?.and_then(|f| f.varint()))
 }
 
+pub fn get_fixed32(bytes: &[u8], number: u32) -> Result<Option<u32>> {
+	Ok(last_field(bytes, number)?.and_then(|f| f.fixed32()))
+}
+
 pub fn get_bytes(bytes: &[u8], number: u32) -> Result<Option<&[u8]>> {
 	Ok(last_field(bytes, number)?.and_then(|f| f.bytes()))
 }

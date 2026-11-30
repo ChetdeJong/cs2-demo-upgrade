@@ -19,10 +19,15 @@ pub mod msg {
 }
 
 pub mod field {
-	// CDemoFileHeader, CDemoPacket, CDemoFullPacket:
+	// CDemoFileHeader, CDemoFileInfo, CDemoPacket, CDemoFullPacket:
 	// https://github.com/SteamTracking/GameTracking-CS2/blob/8cd938ef20c91f76f668224a83cf3019353527ba/Protobufs/demo.proto
 	pub const FILE_HEADER_PATCH_VERSION: u32 = 2;
+	pub const FILE_HEADER_SERVER_NAME: u32 = 3;
+	pub const FILE_HEADER_MAP_NAME: u32 = 5;
 	pub const FILE_HEADER_BUILD_NUM: u32 = 13;
+	pub const FILE_INFO_PLAYBACK_TIME: u32 = 1;
+	pub const FILE_INFO_PLAYBACK_TICKS: u32 = 2;
+	pub const FILE_INFO_PLAYBACK_FRAMES: u32 = 3;
 	pub const SPAWN_GROUPS_MSGS: u32 = 3;
 	pub const PACKET_DATA: u32 = 3;
 	pub const FULL_PACKET_STRING_TABLE: u32 = 1;

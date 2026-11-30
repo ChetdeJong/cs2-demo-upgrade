@@ -100,6 +100,7 @@ stage_recorders! {
 }
 
 impl StageTimings {
+	#[cfg(not(target_arch = "wasm32"))]
 	#[inline(always)]
 	#[allow(unused_variables)]
 	pub(crate) fn add_assign(&mut self, other: &Self) {
