@@ -45,6 +45,7 @@ pub struct UpgradeResult {
 	pub patch_to: u32,
 	pub patch_to_formatted: String,
 	pub bytes_out: u64,
+	pub bytes_in: u64,
 	pub frames: usize,
 }
 
@@ -104,6 +105,7 @@ pub fn upgrade_demo(data: &[u8], on_progress: Option<ProgressCallback>) -> Resul
 
 	let demo = Demo::parse(data).map_err(format_err)?;
 	let out = Cursor::new(Vec::with_capacity(data.len()));
+	let bytes_in = data.len();
 
 	let mut emit = |progress: convert::Progress| {
 		if let Some(cb) = &callback
@@ -125,6 +127,7 @@ pub fn upgrade_demo(data: &[u8], on_progress: Option<ProgressCallback>) -> Resul
 		patch_to: report.patch_to,
 		patch_to_formatted: demo::format_patch(report.patch_to as i32),
 		bytes_out: report.bytes_out,
+		bytes_in: bytes_in as u64,
 		frames: report.port_14155.frames,
 	}
 	.into_ts()

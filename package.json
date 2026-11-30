@@ -8,8 +8,9 @@
   "scripts": {
     "extract": "bun run scripts/extract-assets.ts",
     "extract-demos": "bun run scripts/extract-assets-from-demos.ts",
+    "build:wasm": "bun run scripts/build-wasm.ts",
     "typecheck": "bun check",
-    "format": "bun fmt \"./**/*.ts\" && cargo fmt",
+    "format": "bun fmt \"./**/*.{ts,tsx}\" && cargo fmt",
     "lint": "cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p cs2-demo-upgrade-core --no-default-features -p extract-ref"
   },
   "devDependencies": {

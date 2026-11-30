@@ -25,7 +25,16 @@ pub fn format_duration(seconds: f32) -> String {
 	} else {
 		0
 	};
-	format!("{:02}:{:02}", total / 60, total % 60)
+
+	let hours = total / 3600;
+	let minutes = (total % 3600) / 60;
+	let secs = total % 60;
+
+	if hours > 0 {
+		format!("{hours:02}:{minutes:02}:{secs:02}")
+	} else {
+		format!("{minutes:02}:{secs:02}")
+	}
 }
 
 pub fn parse_header(head: &[u8]) -> Result<DemoHeaderInfo> {
