@@ -172,7 +172,7 @@ function App() {
 
 	return (
 		<div className="flex w-full min-h-dvh bg-muted">
-			<div className="flex flex-col w-full max-w-170 p-4 mx-auto gap-4">
+			<main className="flex flex-col w-full max-w-170 p-4 mx-auto gap-4">
 				<div className="flex justify-between items-end">
 					<h1 className="text-2xl font-bold">CS2 Demo Upgrade</h1>
 					<a
@@ -203,7 +203,7 @@ function App() {
 				) : null}
 
 				{u.error != null ? <ErrorPanel message={u.error} /> : null}
-			</div>
+			</main>
 		</div>
 	);
 }
