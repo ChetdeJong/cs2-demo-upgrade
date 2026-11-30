@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
+[workspace.metadata.bundle]
+package = "cs2-demo-upgrade"
+
 [workspace.dependencies]
 cs2-demo-upgrade-core = { path = "crates/core", default-features = false }
 anyhow = "1.0"

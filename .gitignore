@@ -1,4 +1,5 @@
 node_modules
 target
 demos
+dist
 .env
