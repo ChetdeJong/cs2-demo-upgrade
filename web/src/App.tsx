@@ -98,7 +98,7 @@ function InfoPanel({
 			<CardContent className="gap-2 flex flex-col">
 				<InfoSection rows={rows(file, info)} />
 				{info !== null ? (
-					<p className={info.header.supported ? 'text-green-700' : 'text-destructive'}>
+					<p className={info.header.supported ? 'text-green-700 dark:text-green-400' : 'text-destructive'}>
 						{info.header.supported
 							? `Can be converted from ${info.header.patchVersionFormatted} to 1.41.5.5`
 							: `${info.header.patchVersionFormatted} is unsupported`}
