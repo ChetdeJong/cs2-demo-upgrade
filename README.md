@@ -60,13 +60,13 @@ Patch `1.41.5.5` moved third-person player animation onto server serialized Anim
 
 ## Assets preparation & build packing
 
-Upgrading demos requires Valve's schemas, model paths, skeletons, and animation graphs. These assets are extracted offline once into `data/*.json`, then validated and packed into compressed binary blobs embedded directly into the executable during build process.
+Upgrading demos requires Valve's schemas, model paths, skeletons, and animation graphs. These assets are extracted once into `data/*.json`, then packed into compressed binary blobs embedded directly into the executable during build process.
 
 
 | Source | Tooling | Assets |
 | --- | --- | --- |
-| **CS2 game installs (VPKs)** | Bun + TypeScript (`Source2Viewer-CLI`) | Patch manifests, `phase2` weapon lists, model/resource remap tables, agent mesh groups, weapon skeletons, bone masks, and stripped AG2 graphs and clips. |
-| **Native reference demos (`1.40.8.9`, `1.41.4.1`, `1.41.5.5`)** | Dev extraction binary | Server-side structures unavailable in VPKs: entity schemas, invariant baseline defaults, animation lookup tables, and static AG2 pawn defaults—cross-checked across multiple demos to avoid leaking match-specific state. |
+| **CS2 game installs (VPKs)** | Scripts in `./scripts/` with `Source2Viewer-CLI` | Patch manifests, `phase2` weapon lists, model/resource remap tables, agent mesh groups, weapon skeletons, bone masks, and stripped AG2 graphs and clips. |
+| **Native reference demos (`1.40.8.9`, `1.41.4.1`, `1.41.5.5`)** | `extract-ref` crate | Server-side structures unavailable in VPKs: entity schemas, invariant baseline defaults, animation lookup tables, and static AG2 pawn defaults—cross-checked across multiple demos to avoid leaking match-specific state. |
 
 
 ## Notes
