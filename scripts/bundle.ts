@@ -157,7 +157,7 @@ async function main() {
 	const entries: Zippable = {
 		[binaryName]: await readBytes(binaryPath),
 		LICENSE: await readBytes(join(metadata.workspace_root, 'LICENSE')),
-		// 'README.md': await readBytes(join(metadata.workspace_root, 'README.md')),
+		'README.md': await readBytes(join(metadata.workspace_root, 'README.md')),
 	};
 
 	const crates = collectRuntimeExternalCrates(metadata, rootPkg.id);
