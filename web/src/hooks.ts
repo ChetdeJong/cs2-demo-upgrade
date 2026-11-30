@@ -1,3 +1,4 @@
+import { usePostHog } from '@posthog/react';
 import { useEffect, useReducer, useRef, useState } from 'react';
 
 import type { UpgradeProgress, UpgradeResult } from '@/pkg/cs2_demo_upgrade_wasm';
@@ -60,16 +61,36 @@ export function useUpgrader() {
 	const [state, dispatch] = useReducer(reduce, initial);
 	const worker = useRef<Worker>(null);
 	const fileRef = useRef<File>(null);
+	const posthog = usePostHog();
 
 	function restart() {
 		worker.current?.terminate();
 		const w = new Worker(new URL('./worker.ts', import.meta.url).href, { type: 'module' });
 		w.onmessage = ({ data }: MessageEvent<Message>) => {
+			if (data.kind === 'done') {
+				posthog.capture('demo_upgrade_completed', {
+					bytes_in: data.result.bytesIn,
+					bytes_out: data.result.bytesOut,
+					duration_seconds: data.time,
+					patch_from: data.result.patchFromFormatted,
+					patch_to: data.result.patchToFormatted,
+				});
+				posthog.logger.info('demo upgrade completed', {
+					bytes_in: data.result.bytesIn,
+					bytes_out: data.result.bytesOut,
+					duration_seconds: data.time,
+					patch_from: data.result.patchFromFormatted,
+					patch_to: data.result.patchToFormatted,
+				});
+			} else if (data.kind === 'error') {
+				posthog.logger.error('demo processing failed', { message: data.message });
+			}
 			dispatch(data);
 		};
 		w.onerror = (e: ErrorEvent) => {
 			w.terminate();
 			worker.current = null;
+			posthog.logger.error('demo worker failed unexpectedly', { message: e.message || 'unknown' });
 			dispatch({ kind: 'error', message: e.message || 'Worker failed unexpectedly' });
 		};
 		worker.current = w;
@@ -97,6 +118,8 @@ export function useUpgrader() {
 		if (!fileRef.current) return;
 		const w = worker.current ?? restart();
 		dispatch({ kind: 'convert' });
+		posthog.capture('demo_upgrade_started');
+		posthog.logger.info('demo upgrade started');
 		w.postMessage({ kind: 'upgrade', file: fileRef.current });
 	}
 
