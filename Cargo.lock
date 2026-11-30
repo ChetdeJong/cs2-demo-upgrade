@@ -130,6 +130,8 @@ dependencies = [
  "clap",
  "cs2-demo-upgrade-core",
  "memmap2",
+ "serde",
+ "serde_json",
  "winresource",
 ]
 

@@ -1,17 +1,19 @@
 mod io_ops;
+mod json_out;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use cs2_demo_upgrade_core::convert::{self, Progress, UpgradeReport, Verify, port_14089, port_14130, port_14155};
 use cs2_demo_upgrade_core::demo::{self, Demo, verify};
 use io_ops::{
-	OverwriteChoice, PartialFile, collect_batch_jobs, confirm_batch, confirm_single_overwrite, default_output_path,
-	ensure_distinct_output, map_file, pause_if_standalone_console,
+	BatchJob, OverwriteChoice, PartialFile, collect_batch_jobs, confirm_batch, confirm_single_overwrite,
+	default_output_path, ensure_distinct_output, map_file, pause_if_standalone_console,
 };
+use json_out::Event;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BATCH_LIST_LIMIT: usize = 20;
 
@@ -60,6 +62,10 @@ struct Cli {
 
 	#[arg(short = 'v', long)]
 	verbose: bool,
+
+	/// Emit newline-delimited JSON (NDJSON) events to stdout
+	#[arg(long)]
+	json: bool,
 }
 
 fn resolve_threads(requested: Option<std::num::NonZeroUsize>) -> usize {
@@ -110,8 +116,8 @@ fn run_verify(path: &Path) -> Result<()> {
 	Ok(())
 }
 
-fn format_14089_stats(report: &port_14089::Report) -> (String, Vec<String>) {
-	let line = format!(
+fn format_14089_stats(report: &port_14089::Report) -> String {
+	format!(
 		"port14089: frames {}, entities removed {}, fields copied {}, requantised {}, dropped {}, models remapped {}",
 		report.frames,
 		report.entities_removed,
@@ -119,15 +125,7 @@ fn format_14089_stats(report: &port_14089::Report) -> (String, Vec<String>) {
 		report.fields_requantised,
 		report.fields_dropped,
 		report.models_remapped,
-	);
-	let mut warnings = Vec::new();
-	if report.unknown_pawn_models > 0 {
-		warnings.push(format!(
-			"{} pawn entries had unknown models",
-			report.unknown_pawn_models
-		));
-	}
-	(line, warnings)
+	)
 }
 
 fn format_14130_stats(report: &port_14130::Report) -> String {
@@ -137,8 +135,8 @@ fn format_14130_stats(report: &port_14130::Report) -> String {
 	)
 }
 
-fn format_14155_stats(report: &port_14155::Report) -> (String, Vec<String>) {
-	let line = format!(
+fn format_14155_stats(report: &port_14155::Report) -> String {
+	format!(
 		"port14155: frames {}, entities removed {}, fields copied {}, requantised {}, dropped {}, resources remapped {}, recipes {}, particles {}, mag drops {}, flinches {}",
 		report.frames,
 		report.entities_removed,
@@ -150,50 +148,58 @@ fn format_14155_stats(report: &port_14155::Report) -> (String, Vec<String>) {
 		report.particles_emitted,
 		report.mag_drops_emitted,
 		report.flinches_triggered,
-	);
-	let mut warnings = Vec::new();
-	if report.unknown_pawn_models > 0 {
-		warnings.push(format!(
-			"{} pawn entries had unknown models",
-			report.unknown_pawn_models
-		));
-	}
-	if report.hit_bones_unmapped > 0 {
-		warnings.push(format!(
-			"{} hit-bone writes were outside the 14155 bone map",
-			report.hit_bones_unmapped
-		));
-	}
-	(line, warnings)
+	)
 }
 
-fn collect_report_lines(report: &UpgradeReport) -> (Vec<String>, Vec<String>) {
-	let mut verbose_lines = Vec::new();
-	let mut warnings = Vec::new();
+fn collect_verbose_lines(report: &UpgradeReport) -> Vec<String> {
+	let mut lines = Vec::new();
 	if let Some(r) = &report.port_14089 {
-		let (line, w) = format_14089_stats(r);
-		verbose_lines.push(line);
-		warnings.extend(w);
+		lines.push(format_14089_stats(r));
 	}
 	if let Some(r) = &report.port_14130 {
-		verbose_lines.push(format_14130_stats(r));
+		lines.push(format_14130_stats(r));
 	}
-	let (line, w) = format_14155_stats(&report.port_14155);
-	verbose_lines.push(line);
-	warnings.extend(w);
-	(verbose_lines, warnings)
+	lines.push(format_14155_stats(&report.port_14155));
+	lines
 }
 
-fn convert_one(
+fn collect_warnings(report: &UpgradeReport) -> Vec<String> {
+	let mut warnings = Vec::new();
+	if let Some(r) = &report.port_14089
+		&& r.unknown_pawn_models > 0
+	{
+		warnings.push(format!("{} pawn entries had unknown models", r.unknown_pawn_models));
+	}
+	if report.port_14155.unknown_pawn_models > 0 {
+		warnings.push(format!(
+			"{} pawn entries had unknown models",
+			report.port_14155.unknown_pawn_models
+		));
+	}
+	if report.port_14155.hit_bones_unmapped > 0 {
+		warnings.push(format!(
+			"{} hit-bone writes were outside the 14155 bone map",
+			report.port_14155.hit_bones_unmapped
+		));
+	}
+	warnings
+}
+
+struct ConvertedDemo {
+	bytes_in: u64,
+	report: UpgradeReport,
+	convert_elapsed: Duration,
+	verify_elapsed: Option<Duration>,
+	total_elapsed: Duration,
+}
+
+fn convert_demo(
 	input_path: &Path,
 	out_path: &Path,
 	verify: Verify,
 	threads: usize,
-	verbose: bool,
-	show_progress: bool,
-) -> Result<String> {
-	use std::fmt::Write as _;
-
+	on_progress: &mut dyn FnMut(Progress),
+) -> Result<ConvertedDemo> {
 	let map = map_file(input_path)?;
 	let demo = Demo::parse(&map).with_context(|| format!("parse {}", input_path.display()))?;
 
@@ -201,25 +207,7 @@ fn convert_one(
 	let (partial, file) = PartialFile::create(out_path)?;
 	let writer = BufWriter::with_capacity(256 * 1024, file);
 
-	let mut progress_open = false;
-	let mut on_progress = |p: Progress| {
-		if !show_progress {
-			return;
-		}
-		eprint!("\r{}: {}/{} frames", p.stage, p.done, p.total);
-		if p.done == p.total {
-			eprintln!();
-			progress_open = false;
-		} else {
-			progress_open = true;
-		}
-	};
-
-	let result = convert::upgrade(&demo, writer, verify, threads, &mut on_progress);
-	if progress_open {
-		eprintln!();
-	}
-	let (writer, report) = result?;
+	let (writer, report) = convert::upgrade(&demo, writer, verify, threads, on_progress)?;
 	drop(writer);
 	let convert_elapsed = total_start.elapsed();
 
@@ -247,43 +235,122 @@ fn convert_one(
 	partial.commit()?;
 	let total_elapsed = total_start.elapsed();
 
+	Ok(ConvertedDemo {
+		bytes_in: map.len() as u64,
+		report,
+		convert_elapsed,
+		verify_elapsed,
+		total_elapsed,
+	})
+}
+
+fn convert_one_text(
+	input_path: &Path,
+	out_path: &Path,
+	verify: Verify,
+	threads: usize,
+	verbose: bool,
+	show_progress: bool,
+) -> Result<String> {
+	use std::fmt::Write as _;
+
+	let mut progress_open = false;
+	let mut on_progress = |p: Progress| {
+		if !show_progress {
+			return;
+		}
+		eprint!("\r{}: {}/{} frames", p.stage, p.done, p.total);
+		if p.done == p.total {
+			eprintln!();
+			progress_open = false;
+		} else {
+			progress_open = true;
+		}
+	};
+
+	let result = convert_demo(input_path, out_path, verify, threads, &mut on_progress);
+	if progress_open {
+		eprintln!();
+	}
+	let converted = result?;
+
 	let mut out = String::new();
 	let _ = writeln!(out, "Converted: {}", out_path.display());
 	let _ = writeln!(
 		out,
 		"Patch {} -> {}; Size {:.2} -> {:.2} MiB",
-		demo::format_patch(report.patch_from),
-		demo::format_patch(report.patch_to as i32),
-		map.len() as f64 / (1024.0 * 1024.0),
-		report.bytes_out as f64 / (1024.0 * 1024.0)
+		demo::format_patch(converted.report.patch_from),
+		demo::format_patch(converted.report.patch_to as i32),
+		converted.bytes_in as f64 / (1024.0 * 1024.0),
+		converted.report.bytes_out as f64 / (1024.0 * 1024.0)
 	);
-	let _ = writeln!(out, "Time total: {:.2}s", total_elapsed.as_secs_f64());
+	let _ = writeln!(out, "Time total: {:.2}s", converted.total_elapsed.as_secs_f64());
 
-	let (verbose_lines, warnings) = collect_report_lines(&report);
 	if verbose {
-		for line in &verbose_lines {
+		for line in collect_verbose_lines(&converted.report) {
 			let _ = writeln!(out, "{line}");
 		}
-		match verify_elapsed {
+		match converted.verify_elapsed {
 			Some(elapsed) => {
 				let _ = writeln!(
 					out,
 					"timing: convert {:.2}s, verify {:.2}s",
-					convert_elapsed.as_secs_f64(),
+					converted.convert_elapsed.as_secs_f64(),
 					elapsed.as_secs_f64()
 				);
 			}
 			None => {
-				let _ = writeln!(out, "timing: convert {:.2}s", convert_elapsed.as_secs_f64());
+				let _ = writeln!(out, "timing: convert {:.2}s", converted.convert_elapsed.as_secs_f64());
 			}
 		}
 	}
 	#[cfg(feature = "bench-timings")]
-	format_bench_timings(&mut out, &report.timings, verify_elapsed);
-	for warning in &warnings {
+	format_bench_timings(&mut out, &converted.report.timings, converted.verify_elapsed);
+	for warning in collect_warnings(&converted.report) {
 		let _ = writeln!(out, "warning: {warning}");
 	}
 	Ok(out)
+}
+
+fn convert_one_json(input_path: &Path, out_path: &Path, verify: Verify, threads: usize) -> Result<(), ()> {
+	let input_str = input_path.to_string_lossy();
+	let output_str = out_path.to_string_lossy();
+	json_out::emit(&Event::Start {
+		input: &input_str,
+		output: &output_str,
+	});
+
+	let mut on_progress = |p: Progress| {
+		json_out::emit(&Event::Progress {
+			input: &input_str,
+			stage: p.stage,
+			done: p.done,
+			total: p.total,
+		});
+	};
+
+	match convert_demo(input_path, out_path, verify, threads, &mut on_progress) {
+		Ok(converted) => {
+			json_out::emit(&Event::Done {
+				input: &input_str,
+				output: &output_str,
+				patch_from: demo::format_patch(converted.report.patch_from),
+				patch_to: demo::format_patch(converted.report.patch_to as i32),
+				bytes_in: converted.bytes_in,
+				bytes_out: converted.report.bytes_out,
+				elapsed_ms: converted.total_elapsed.as_millis() as u64,
+				warnings: collect_warnings(&converted.report),
+			});
+			Ok(())
+		}
+		Err(err) => {
+			json_out::emit(&Event::Error {
+				input: Some(&input_str),
+				message: format!("{err:#}"),
+			});
+			Err(())
+		}
+	}
 }
 
 #[cfg(feature = "bench-timings")]
@@ -330,7 +397,7 @@ fn format_bench_timings(
 	push_stage("sum", &tot);
 }
 
-fn run_single(input_path: &Path, cli: &Cli) -> Result<()> {
+fn run_single(input_path: &Path, cli: &Cli) -> Result<ExitCode> {
 	if cli.recursive {
 		bail!("--recursive (-r) only applies when input is a folder");
 	}
@@ -339,57 +406,181 @@ fn run_single(input_path: &Path, cli: &Cli) -> Result<()> {
 		bail!("output path is a directory: {}", out_path.display());
 	}
 	ensure_distinct_output(input_path, &out_path)?;
-	if !confirm_single_overwrite(&out_path, cli.force)? {
+	if !confirm_single_overwrite(&out_path, cli.force, cli.json)? {
 		println!("Aborted.");
-		return Ok(());
+		return Ok(ExitCode::SUCCESS);
 	}
 
 	let verify = if cli.verify { Verify::On } else { Verify::Off };
 	let threads = resolve_threads(cli.threads);
+	if cli.json {
+		return Ok(match convert_one_json(input_path, &out_path, verify, threads) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(()) => ExitCode::FAILURE,
+		});
+	}
 	println!("{}", input_path.display());
-	let summary = convert_one(input_path, &out_path, verify, threads, cli.verbose, true)?;
+	let summary = convert_one_text(input_path, &out_path, verify, threads, cli.verbose, true)?;
 	print!("{summary}");
-	Ok(())
+	Ok(ExitCode::SUCCESS)
 }
 
-fn run_batch(inputs: &[PathBuf], cli: &Cli) -> Result<()> {
-	let has_dir = inputs.iter().any(|p| p.is_dir());
-	if cli.recursive && !has_dir {
-		bail!("--recursive (-r) only applies when an input is a folder");
-	}
-	let mut jobs = collect_batch_jobs(inputs, cli.output.as_deref(), cli.recursive)?;
-	if jobs.is_empty() {
-		if inputs.len() == 1 {
-			println!("No demos found in {}", inputs[0].display());
-		} else {
-			println!("No demos found.");
-		}
-		return Ok(());
-	}
-
+fn print_batch_found(inputs: &[PathBuf], jobs: &[BatchJob], recursive: bool) {
 	let total_found = jobs.len();
-	let existing_count = jobs.iter().filter(|j| j.output.exists()).count();
 	let single_dir = (inputs.len() == 1 && inputs[0].is_dir()).then_some(inputs[0].as_path());
 	if let Some(dir) = single_dir {
 		println!(
 			"Found {total_found} demo(s) in {}{}",
 			dir.display(),
-			if cli.recursive { " (recursive)" } else { "" }
+			if recursive { " (recursive)" } else { "" }
 		);
 	} else {
 		println!("Found {total_found} demo(s)");
 	}
 	if total_found <= BATCH_LIST_LIMIT {
-		for job in &jobs {
+		for job in jobs {
 			let shown = single_dir
 				.and_then(|dir| job.input.strip_prefix(dir).ok())
 				.unwrap_or(&job.input);
 			println!("  {}", shown.display());
 		}
 	}
+}
+
+fn run_batch_json(jobs: &[BatchJob], verify: Verify, threads: usize, batch_workers: usize) -> ExitCode {
+	if batch_workers == 1 {
+		let mut failed = false;
+		for job in jobs {
+			if convert_one_json(&job.input, &job.output, verify, threads).is_err() {
+				failed = true;
+			}
+		}
+		return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+	}
+
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+	let per_demo_threads = (threads / batch_workers).max(1);
+	let next_idx = AtomicUsize::new(0);
+	let failed = AtomicBool::new(false);
+
+	std::thread::scope(|scope| {
+		for _ in 0..batch_workers {
+			scope.spawn(|| {
+				loop {
+					let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+					let Some(job) = jobs.get(idx) else {
+						break;
+					};
+					if convert_one_json(&job.input, &job.output, verify, per_demo_threads).is_err() {
+						failed.store(true, Ordering::Relaxed);
+					}
+				}
+			});
+		}
+	});
+
+	if failed.load(Ordering::Relaxed) {
+		ExitCode::FAILURE
+	} else {
+		ExitCode::SUCCESS
+	}
+}
+
+fn run_batch_text(
+	jobs: &[BatchJob],
+	verify: Verify,
+	threads: usize,
+	batch_workers: usize,
+	verbose: bool,
+) -> (usize, usize) {
+	let to_run = jobs.len();
+	println!("Converting {to_run} demo(s)...");
+	let _ = std::io::stdout().flush();
+
+	if batch_workers == 1 {
+		let mut succeeded = 0usize;
+		let mut failed = 0usize;
+		for (i, job) in jobs.iter().enumerate() {
+			println!("[{}/{}] {}", i + 1, to_run, job.input.display());
+			match convert_one_text(&job.input, &job.output, verify, threads, verbose, true) {
+				Ok(summary) => {
+					print!("{summary}");
+					succeeded += 1;
+				}
+				Err(err) => {
+					eprintln!("error: {}: {err:#}", job.input.display());
+					failed += 1;
+				}
+			}
+		}
+		return (succeeded, failed);
+	}
+
+	use std::sync::Mutex;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	let per_demo_threads = (threads / batch_workers).max(1);
+	let next_idx = AtomicUsize::new(0);
+	let done_count = AtomicUsize::new(0);
+	let out_lock = Mutex::new(());
+	let ok_count = AtomicUsize::new(0);
+	let err_count = AtomicUsize::new(0);
+
+	std::thread::scope(|scope| {
+		for _ in 0..batch_workers {
+			scope.spawn(|| {
+				loop {
+					let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+					let Some(job) = jobs.get(idx) else {
+						break;
+					};
+					let res = convert_one_text(&job.input, &job.output, verify, per_demo_threads, verbose, false);
+					let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+					let _guard = out_lock.lock().unwrap();
+					match res {
+						Ok(summary) => {
+							ok_count.fetch_add(1, Ordering::Relaxed);
+							println!("[{finished}/{to_run}] {}", job.input.display());
+							print!("{summary}");
+						}
+						Err(err) => {
+							err_count.fetch_add(1, Ordering::Relaxed);
+							eprintln!("[{finished}/{to_run}] error: {}: {err:#}", job.input.display());
+						}
+					}
+				}
+			});
+		}
+	});
+
+	(ok_count.load(Ordering::Relaxed), err_count.load(Ordering::Relaxed))
+}
+
+fn run_batch(inputs: &[PathBuf], cli: &Cli) -> Result<ExitCode> {
+	let has_dir = inputs.iter().any(|p| p.is_dir());
+	if cli.recursive && !has_dir {
+		bail!("--recursive (-r) only applies when an input is a folder");
+	}
+	let mut jobs = collect_batch_jobs(inputs, cli.output.as_deref(), cli.recursive)?;
+	if jobs.is_empty() {
+		if !cli.json {
+			if inputs.len() == 1 {
+				println!("No demos found in {}", inputs[0].display());
+			} else {
+				println!("No demos found.");
+			}
+		}
+		return Ok(ExitCode::SUCCESS);
+	}
+
+	let existing_count = jobs.iter().filter(|j| j.output.exists()).count();
+	if !cli.json {
+		print_batch_found(inputs, &jobs, cli.recursive);
+	}
 
 	let mut skipped = 0usize;
-	match confirm_batch(total_found, existing_count, cli.force)? {
+	match confirm_batch(jobs.len(), existing_count, cli.force, cli.json)? {
 		OverwriteChoice::OverwriteAll => {}
 		OverwriteChoice::SkipExisting => {
 			jobs.retain(|j| {
@@ -402,102 +593,44 @@ fn run_batch(inputs: &[PathBuf], cli: &Cli) -> Result<()> {
 			});
 			if jobs.is_empty() {
 				println!("All {skipped} output file(s) already exist; nothing to convert.");
-				return Ok(());
+				return Ok(ExitCode::SUCCESS);
 			}
 		}
 		OverwriteChoice::Abort => {
 			println!("Aborted.");
-			return Ok(());
+			return Ok(ExitCode::SUCCESS);
 		}
 	}
 
 	let verify = if cli.verify { Verify::On } else { Verify::Off };
 	let threads = resolve_threads(cli.threads);
-	let batch_start = Instant::now();
-	let to_run = jobs.len();
-	let mut succeeded = 0usize;
-	let mut failed = 0usize;
-
 	// Cap concurrent demos at 4 to keep mmap + heap RSS bounded while dividing the thread budget.
-	let batch_workers = if to_run > 1 && threads > 1 {
-		threads.min(to_run).min(4)
+	let batch_workers = if jobs.len() > 1 && threads > 1 {
+		threads.min(jobs.len()).min(4)
 	} else {
 		1
 	};
 
-	println!("Converting {to_run} demo(s)...");
-	let _ = std::io::stdout().flush();
-
-	if batch_workers == 1 {
-		for (i, job) in jobs.iter().enumerate() {
-			println!("[{}/{}] {}", i + 1, to_run, job.input.display());
-			match convert_one(&job.input, &job.output, verify, threads, cli.verbose, true) {
-				Ok(summary) => {
-					print!("{summary}");
-					succeeded += 1;
-				}
-				Err(err) => {
-					eprintln!("error: {}: {err:#}", job.input.display());
-					failed += 1;
-				}
-			}
-		}
-	} else {
-		use std::sync::Mutex;
-		use std::sync::atomic::{AtomicUsize, Ordering};
-
-		let per_demo_threads = (threads / batch_workers).max(1);
-		let next_idx = AtomicUsize::new(0);
-		let done_count = AtomicUsize::new(0);
-		let out_lock = Mutex::new(());
-		let ok_count = AtomicUsize::new(0);
-		let err_count = AtomicUsize::new(0);
-
-		std::thread::scope(|scope| {
-			for _ in 0..batch_workers {
-				scope.spawn(|| {
-					loop {
-						let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-						if idx >= to_run {
-							break;
-						}
-						let job = &jobs[idx];
-						let res = convert_one(&job.input, &job.output, verify, per_demo_threads, cli.verbose, false);
-						let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-						let _guard = out_lock.lock().unwrap();
-						match res {
-							Ok(summary) => {
-								ok_count.fetch_add(1, Ordering::Relaxed);
-								println!("[{finished}/{to_run}] {}", job.input.display());
-								print!("{summary}");
-							}
-							Err(err) => {
-								err_count.fetch_add(1, Ordering::Relaxed);
-								eprintln!("[{finished}/{to_run}] error: {}: {err:#}", job.input.display());
-							}
-						}
-					}
-				});
-			}
-		});
-
-		succeeded = ok_count.load(Ordering::Relaxed);
-		failed = err_count.load(Ordering::Relaxed);
+	if cli.json {
+		return Ok(run_batch_json(&jobs, verify, threads, batch_workers));
 	}
 
+	let batch_start = Instant::now();
+	let (succeeded, failed) = run_batch_text(&jobs, verify, threads, batch_workers, cli.verbose);
 	println!(
 		"Batch done in {:.2}s: {succeeded} converted, {skipped} skipped, {failed} failed",
 		batch_start.elapsed().as_secs_f64()
 	);
 	if failed > 0 {
-		bail!("{failed} of {to_run} demo(s) failed");
+		bail!("{failed} of {} demo(s) failed", jobs.len());
 	}
-	Ok(())
+	Ok(ExitCode::SUCCESS)
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<ExitCode> {
 	if let Some(Command::Verify { demo }) = cli.command {
-		return run_verify(&demo);
+		run_verify(&demo)?;
+		return Ok(ExitCode::SUCCESS);
 	}
 
 	if cli.inputs.is_empty() {
@@ -517,19 +650,43 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-	let code = match Cli::try_parse() {
-		Ok(cli) => match run(cli) {
-			Ok(()) => ExitCode::SUCCESS,
-			Err(err) => {
-				eprintln!("Error: {err:?}");
-				ExitCode::FAILURE
-			}
-		},
+	let raw_json = std::env::args_os().any(|a| a == "--json");
+	let cli = match Cli::try_parse() {
+		Ok(cli) => cli,
 		Err(err) => {
-			let _ = err.print();
-			ExitCode::from(err.exit_code().clamp(0, 255) as u8)
+			let exit_code = err.exit_code();
+			if exit_code != 0 && raw_json {
+				json_out::emit(&Event::Error {
+					input: None,
+					message: err.render().to_string().trim().to_string(),
+				});
+			} else {
+				let _ = err.print();
+			}
+			if !raw_json {
+				pause_if_standalone_console();
+			}
+			return ExitCode::from(exit_code.clamp(0, 255) as u8);
 		}
 	};
-	pause_if_standalone_console();
+
+	let json = cli.json;
+	let code = match run(cli) {
+		Ok(code) => code,
+		Err(err) => {
+			if json {
+				json_out::emit(&Event::Error {
+					input: None,
+					message: format!("{err:#}"),
+				});
+			} else {
+				eprintln!("Error: {err:?}");
+			}
+			ExitCode::FAILURE
+		}
+	};
+	if !json {
+		pause_if_standalone_console();
+	}
 	code
 }

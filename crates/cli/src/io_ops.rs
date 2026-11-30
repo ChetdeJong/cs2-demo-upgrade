@@ -203,11 +203,11 @@ fn read_prompt_line(prompt: &str) -> Result<String> {
 	Ok(line.trim().to_ascii_lowercase())
 }
 
-pub(crate) fn confirm_single_overwrite(out_path: &Path, force: bool) -> Result<bool> {
+pub(crate) fn confirm_single_overwrite(out_path: &Path, force: bool, non_interactive: bool) -> Result<bool> {
 	if !out_path.exists() || force {
 		return Ok(true);
 	}
-	if !io::stdin().is_terminal() {
+	if non_interactive || !io::stdin().is_terminal() {
 		bail!(
 			"output already exists: {} (pass --force to overwrite)",
 			out_path.display()
@@ -217,12 +217,17 @@ pub(crate) fn confirm_single_overwrite(out_path: &Path, force: bool) -> Result<b
 	Ok(matches!(answer.as_str(), "" | "y" | "yes"))
 }
 
-pub(crate) fn confirm_batch(total: usize, existing: usize, force: bool) -> Result<OverwriteChoice> {
+pub(crate) fn confirm_batch(
+	total: usize,
+	existing: usize,
+	force: bool,
+	non_interactive: bool,
+) -> Result<OverwriteChoice> {
 	if force {
 		return Ok(OverwriteChoice::OverwriteAll);
 	}
 	if existing > 0 {
-		if !io::stdin().is_terminal() {
+		if non_interactive || !io::stdin().is_terminal() {
 			bail!("{existing} of {total} output file(s) already exist (pass --force to overwrite)");
 		}
 		let answer = read_prompt_line(&format!(
@@ -234,7 +239,7 @@ pub(crate) fn confirm_batch(total: usize, existing: usize, force: bool) -> Resul
 			_ => OverwriteChoice::Abort,
 		});
 	}
-	if !io::stdin().is_terminal() {
+	if non_interactive || !io::stdin().is_terminal() {
 		return Ok(OverwriteChoice::OverwriteAll);
 	}
 	let answer = read_prompt_line(&format!("Convert {total} demo(s)? [Y/n]: "))?;
