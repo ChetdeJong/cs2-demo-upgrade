@@ -536,7 +536,6 @@ impl<'a> WeaponAnimTracker<'a> {
 		restarted: &[i32],
 		source_classes: &EntityClasses,
 		mapper: &SchemaMapper<'_>,
-		has_pvs: bool,
 	) -> Result<()> {
 		let snapshot: Vec<(i32, Option<WeaponState>, u32)> = self
 			.machines
@@ -567,7 +566,6 @@ impl<'a> WeaponAnimTracker<'a> {
 			field_ops::merge_entity_fields(
 				converted,
 				entity_index,
-				has_pvs,
 				vec![
 					FieldValue {
 						path: paths.state,

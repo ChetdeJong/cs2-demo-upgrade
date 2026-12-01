@@ -307,25 +307,32 @@ impl<'a> Port14089<'a> {
 	) -> Result<Vec<u8>> {
 		let before_classes = live_source.clone();
 		let t_edec = Timer::start();
-		let (decoded, has_pvs) =
+		let (decoded, _) =
 			field_ops::decode_packet_entities_with_pvs(self.source_schema, live_source, &message.payload)?;
 		timings.add_entity_decode(t_edec);
 
 		let t_map = Timer::start();
-		// 1. Drop entries belonging to classes removed in 14089.
+		// 1. Drop entries belonging to classes removed in 14089 and strip deprecated 2-bit PVS flags (field 16)
 		let kept: Vec<Entry> = decoded
 			.entries
 			.into_iter()
-			.filter(|entry| {
+			.filter_map(|mut entry| {
+				match &mut entry.command {
+					Command::UpdateNoFields { .. } => return None,
+					Command::Update { pvs_high_bit, .. } => *pvs_high_bit = None,
+					_ => {}
+				}
 				let class_id = match entry.command {
 					Command::Create { class_id, .. } => Some(class_id),
 					_ => before_classes.get(entry.index),
 				};
-				let drop = class_id.is_some_and(|c| self.dropped_classes.contains(&c));
-				if drop && matches!(entry.command, Command::Create { .. }) {
-					self.report.entities_removed += 1;
+				if class_id.is_some_and(|c| self.dropped_classes.contains(&c)) {
+					if matches!(entry.command, Command::Create { .. }) {
+						self.report.entities_removed += 1;
+					}
+					return None;
 				}
-				!drop
+				Some(entry)
 			})
 			.collect();
 
@@ -367,11 +374,11 @@ impl<'a> Port14089<'a> {
 
 		// 4. Inject synthesized weapon animation states and pawn velocities.
 		self.weapon_anim
-			.inject_states(&mut converted, &restarted_weapons, live_source, &self.mapper, has_pvs)?;
+			.inject_states(&mut converted, &restarted_weapons, live_source, &self.mapper)?;
 		if is_full_packet {
 			self.pawn_velocity.inject_checkpoint_velocities(&mut converted);
 		}
-		self.pawn_velocity.inject_updates(&mut converted, &moved_pawns, has_pvs);
+		self.pawn_velocity.inject_updates(&mut converted, &moved_pawns);
 
 		// 5. Drop synthesized updates targeting entities currently outside PVS.
 		if !is_full_packet {
@@ -399,7 +406,7 @@ impl<'a> Port14089<'a> {
 			&self.target.schema,
 			&message.payload,
 			&converted,
-			has_pvs,
+			false,
 			None,
 			&decoded.tail,
 		)?;
@@ -410,6 +417,7 @@ impl<'a> Port14089<'a> {
 			pb::Edit::bytes(field::PACKET_ENTITIES_ENTITY_DATA, &encoded),
 			pb::Edit::bytes(field::PACKET_ENTITIES_SERIALIZED_ENTITIES, &serialized),
 			pb::Edit::varint(field::PACKET_ENTITIES_UPDATED_ENTRIES, entry_count as u64),
+			pb::Edit::varint(field::PACKET_ENTITIES_HAS_PVS_VIS_BITS, 0),
 		];
 		let mut patched = pb::set_fields(&message.payload, &mut edits)?;
 		ensure!(
