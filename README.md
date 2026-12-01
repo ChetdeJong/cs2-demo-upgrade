@@ -71,7 +71,7 @@ Upgrading demos requires Valve's schemas, model paths, skeletons, and animation 
 
 ## Notes
 
-- Research and *most* of the code in this project are AI-assited.
+- Research and *most* of the code in this project are AI-assisted.
 - Thanks to [LaihoE/demoparser](https://github.com/LaihoE/demoparser) and [related projects](https://github.com/LaihoE/demoparser#acknowledgements) for researching on CS2 demo format, that made this tool possible.
 - This project does not accept PRs without prior discussion.
 - This project does not provide any technical support, but you are free to create an issue to report bugs.
