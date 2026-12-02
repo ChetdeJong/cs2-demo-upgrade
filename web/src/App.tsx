@@ -130,7 +130,7 @@ function ProgressPanel({ progress, busy }: { progress: UpgradeProgress | null; b
 }
 
 function ResultPanel({ fileName, result }: { fileName: string; result: Result }) {
-	const url = useObjectUrl(result.data);
+	const url = useObjectUrl(result.blob);
 	const download = fileName.replace(/\.dem$/i, '') + '_upgraded.dem';
 
 	return (

@@ -4,9 +4,7 @@ import { useEffect, useReducer, useRef, useState } from 'react';
 import type { UpgradeProgress, UpgradeResult } from '@/pkg/cs2_demo_upgrade_wasm';
 import type { DemoInfo, Message } from '@/src/worker';
 
-export type Result = {
-	time: number;
-} & UpgradeResult;
+export type Result = Omit<UpgradeResult, 'data'> & { time: number; blob: Blob };
 
 interface State {
 	file: File | null;
@@ -50,7 +48,13 @@ function reduce(state: State, a: Action): State {
 		case 'progress':
 			return { ...state, progress: { ...a.data } };
 		case 'done': {
-			return { ...state, view: 'done', busy: false, result: { ...a.result, time: a.time } };
+			const { data, ...report } = a.result;
+			return {
+				...state,
+				view: 'done',
+				busy: false,
+				result: { ...report, time: a.time, blob: new Blob([data as Uint8Array<ArrayBuffer>]) },
+			};
 		}
 		case 'error':
 			return { ...state, busy: false, error: a.message };
@@ -63,9 +67,13 @@ export function useUpgrader() {
 	const fileRef = useRef<File>(null);
 	const posthog = usePostHog();
 
-	function restart() {
+	function spawn() {
 		worker.current?.terminate();
 		const w = new Worker(new URL('./worker.ts', import.meta.url).href, { type: 'module' });
+		const stop = () => {
+			w.terminate();
+			if (worker.current === w) worker.current = null;
+		};
 		w.onmessage = ({ data }: MessageEvent<Message>) => {
 			if (data.kind === 'done') {
 				posthog.capture('demo_upgrade_completed', {
@@ -85,11 +93,11 @@ export function useUpgrader() {
 			} else if (data.kind === 'error') {
 				posthog.logger.error('demo processing failed', { message: data.message });
 			}
+			if (data.kind !== 'progress') stop();
 			dispatch(data);
 		};
 		w.onerror = (e: ErrorEvent) => {
-			w.terminate();
-			worker.current = null;
+			stop();
 			posthog.logger.error('demo worker failed unexpectedly', { message: e.message || 'unknown' });
 			dispatch({ kind: 'error', message: e.message || 'Worker failed unexpectedly' });
 		};
@@ -98,7 +106,6 @@ export function useUpgrader() {
 	}
 
 	useEffect(() => {
-		restart();
 		return () => {
 			worker.current?.terminate();
 			worker.current = null;
@@ -108,7 +115,7 @@ export function useUpgrader() {
 	const loading = state.view === 'info' && !state.info && state.error == null;
 
 	function pick(file: File) {
-		const w = !worker.current || state.busy || loading ? restart() : worker.current;
+		const w = spawn();
 		dispatch({ kind: 'pick', file });
 		fileRef.current = file;
 		w.postMessage({ kind: 'inspect', file });
@@ -116,7 +123,7 @@ export function useUpgrader() {
 
 	function convert() {
 		if (!fileRef.current) return;
-		const w = worker.current ?? restart();
+		const w = spawn();
 		dispatch({ kind: 'convert' });
 		posthog.capture('demo_upgrade_started');
 		posthog.logger.info('demo upgrade started');
@@ -137,12 +144,12 @@ export function useElapsed(running: boolean) {
 	return elapsed;
 }
 
-export function useObjectUrl(data: Uint8Array) {
+export function useObjectUrl(blob: Blob) {
 	const [url, setUrl] = useState<string | undefined>(undefined);
 	useEffect(() => {
-		const objectUrl = URL.createObjectURL(new Blob([data as Uint8Array<ArrayBuffer>]));
+		const objectUrl = URL.createObjectURL(blob);
 		setUrl(objectUrl);
 		return () => URL.revokeObjectURL(objectUrl);
-	}, [data]);
+	}, [blob]);
 	return url;
 }
