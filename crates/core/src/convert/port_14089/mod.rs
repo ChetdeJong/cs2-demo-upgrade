@@ -166,7 +166,7 @@ impl<'a> Port14089<'a> {
 	}
 
 	fn patch_file_header(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-		let patched = patch_file_header(data, TARGET_PATCH, self.target.reference.build_num)?;
+		let patched = patch_file_header(data, TARGET_PATCH, self.target.reference.build_num, None)?;
 		self.headers_patched += 1;
 		Ok(patched)
 	}

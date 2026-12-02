@@ -5,7 +5,9 @@ use crate::assets::{self, Remap14155};
 use crate::codec::{self, Bits, Command, EntityClasses, Entry, FieldValue, Path, Schema, Value};
 use crate::convert::Verify;
 use crate::convert::bench::{StageTimings, Timer};
-use crate::convert::common::{BaselinePair, get_or_init_once, patch_file_header, patch_server_info};
+use crate::convert::common::{
+	BaselinePair, find_server_start_tick, get_or_init_once, patch_file_header, patch_server_info,
+};
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::manifest::{self, Edit};
 use crate::convert::pipeline::{Stage, StageAction, StreamFrame};
@@ -229,6 +231,7 @@ pub(crate) struct Port14155<'a> {
 	#[allow(clippy::option_option)]
 	weapon_attach_paths: Vec<Option<Option<(Path, Path)>>>,
 	pub(super) last_sign_on_create: Option<(usize, usize)>,
+	server_start_tick_backfill: Option<i32>,
 	verify: Verify,
 	pub(super) source_classes: EntityClasses,
 	pub(super) output_classes: EntityClasses,
@@ -262,6 +265,7 @@ impl<'a> Port14155<'a> {
 		let ag2_tracker = Ag2Tracker::new(&target.schema, &target.named, crate::demo::patch_version(src)?)?;
 		let has_dropped_classes = (0..source_schema.classes.len() as u32).any(|c| mapper.map_class_opt(c).is_none());
 		let last_sign_on_create = find_last_sign_on_create(src)?;
+		let server_start_tick_backfill = find_server_start_tick(src)?;
 
 		Ok(Self {
 			target,
@@ -278,6 +282,7 @@ impl<'a> Port14155<'a> {
 			pending_hurt: Vec::new(),
 			weapon_attach_paths: vec![None; target.schema.classes.len()],
 			last_sign_on_create,
+			server_start_tick_backfill,
 			verify,
 			source_classes: EntityClasses::default(),
 			output_classes: EntityClasses::default(),
@@ -352,7 +357,12 @@ impl<'a> Port14155<'a> {
 	}
 
 	fn patch_file_header(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-		let patched = patch_file_header(data, TARGET_PATCH, self.target.build_num)?;
+		let patched = patch_file_header(
+			data,
+			TARGET_PATCH,
+			self.target.build_num,
+			self.server_start_tick_backfill,
+		)?;
 		self.headers_patched += 1;
 		Ok(patched)
 	}
