@@ -10,7 +10,9 @@ use crate::convert::common::{BaselinePair, get_or_init_once, patch_file_header, 
 use crate::convert::field_ops;
 use crate::convert::manifest;
 use crate::convert::pipeline::{Stage, StageAction, StreamFrame};
-use crate::convert::port_14089::entity_patch::{NativeExtras, OutputVerifier, patch_silenced_shot};
+use crate::convert::port_14089::entity_patch::{
+	NativeExtras, OutputVerifier, RoundLifecycleTracker, patch_silenced_shot,
+};
 use crate::convert::port_14089::pawn_state::PawnVelocityTracker;
 use crate::convert::port_14089::weapon_anim::WeaponAnimTracker;
 use crate::convert::resource::{self, PawnAppearanceTracker};
@@ -97,6 +99,7 @@ pub(crate) struct Port14089<'a> {
 	pawn_velocity: PawnVelocityTracker<'a>,
 	pawn_appearance: PawnAppearanceTracker<'a>,
 	native_extras: NativeExtras<'a>,
+	round_lifecycle: RoundLifecycleTracker<'a>,
 	output_verifier: OutputVerifier<'a>,
 	verify: Verify,
 	source_classes: EntityClasses,
@@ -147,6 +150,7 @@ impl<'a> Port14089<'a> {
 			pawn_velocity: PawnVelocityTracker::new(source_schema, source_named, &target.named)?,
 			pawn_appearance,
 			native_extras: NativeExtras::new(source_named, &target.named)?,
+			round_lifecycle: RoundLifecycleTracker::new(source_named, &target.schema, &target.named)?,
 			output_verifier: OutputVerifier::new(
 				&target.schema,
 				&target.named,
@@ -358,6 +362,8 @@ impl<'a> Port14089<'a> {
 					self.pawn_appearance
 						.apply_to_entity(entry.index, new_class, fields, true, is_full_packet)?;
 					self.native_extras.apply_to_entity(new_class, fields);
+					self.round_lifecycle
+						.apply_to_entity(new_class, fields, true, is_full_packet)?;
 				}
 				Command::Update { fields, .. } => {
 					let old_class = live_source
@@ -367,6 +373,8 @@ impl<'a> Port14089<'a> {
 					self.pawn_appearance
 						.apply_to_entity(entry.index, new_class, fields, false, is_full_packet)?;
 					self.native_extras.apply_to_entity(new_class, fields);
+					self.round_lifecycle
+						.apply_to_entity(new_class, fields, false, is_full_packet)?;
 				}
 				_ => {}
 			}
