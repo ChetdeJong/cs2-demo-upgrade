@@ -349,7 +349,8 @@ impl<'a> Port14089<'a> {
 		let moved_pawns = if is_full_packet {
 			Vec::new()
 		} else {
-			self.pawn_velocity.observe_packet(&kept, self.server_tick)?
+			self.pawn_velocity
+				.observe_packet(&kept, live_source, self.server_tick)?
 		};
 
 		// 3. Map kept entity fields onto the 14089 schema and apply per-entity fixups in place.
