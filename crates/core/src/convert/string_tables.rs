@@ -5,7 +5,7 @@ use crate::demo::packet::msg;
 use crate::demo::stringtable::{self, IndexStep, Key, TableFormat};
 use crate::demo::{NetMessage, pb};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const INSTANCE_BASELINE_TABLE: &str = "instancebaseline";
 pub(crate) const USERINFO_TABLE: &str = "userinfo";
@@ -92,6 +92,7 @@ pub(crate) enum BaselineEvent<'a> {
 #[derive(Default)]
 pub(crate) struct BaselineObserver {
 	tables: Vec<TableFormat>,
+	baseline_keys: BTreeMap<i32, Vec<u8>>,
 }
 
 impl BaselineObserver {
@@ -103,13 +104,16 @@ impl BaselineObserver {
 		match message.msg_type {
 			msg::SVC_CLEAR_ALL_STRING_TABLES => {
 				self.tables.clear();
+				self.baseline_keys.clear();
 				on_event(BaselineEvent::Cleared)?;
 			}
 			msg::SVC_CREATE_STRING_TABLE => {
 				let format = parse_table_format(&message.payload)?;
 				if format.name == INSTANCE_BASELINE_TABLE {
+					self.baseline_keys.clear();
+					on_event(BaselineEvent::Cleared)?;
 					let (data, count, _) = decode_create_data(&message.payload)?;
-					Self::emit_entries(&data, count, &format, &mut on_event)?;
+					self.emit_entries(&data, count, &format, &mut on_event)?;
 				}
 				self.tables.push(format);
 			}
@@ -121,7 +125,7 @@ impl BaselineObserver {
 					.context("update of unknown string table")?
 					.clone();
 				if format.name == INSTANCE_BASELINE_TABLE {
-					Self::emit_entries(data, count, &format, &mut on_event)?;
+					self.emit_entries(data, count, &format, &mut on_event)?;
 				}
 			}
 			_ => {}
@@ -130,6 +134,7 @@ impl BaselineObserver {
 	}
 
 	fn emit_entries(
+		&mut self,
 		data: &[u8],
 		count: i32,
 		format: &TableFormat,
@@ -137,14 +142,14 @@ impl BaselineObserver {
 	) -> Result<()> {
 		let update = stringtable::decode(data, count, format)?;
 		for entry in &update.entries {
-			let (Some(key), Some(val)) = (&entry.key, &entry.value) else {
+			if let Some(key) = &entry.key {
+				self.baseline_keys.insert(entry.index, key.full.clone());
+			}
+			let (Some(key), Some(val)) = (self.baseline_keys.get(&entry.index), &entry.value) else {
 				continue;
 			};
 			let data = val.data()?;
-			on_event(BaselineEvent::Entry {
-				key: &key.full,
-				data: &data,
-			})?;
+			on_event(BaselineEvent::Entry { key, data: &data })?;
 		}
 		Ok(())
 	}
@@ -260,6 +265,7 @@ pub(crate) fn rewrite_userinfo_value(value: &[u8]) -> Result<Option<Vec<u8>>> {
 pub(crate) struct BaselineRewriter {
 	tables: Vec<TableFormat>,
 	removed_slots: BTreeSet<i32>,
+	baseline_keys: BTreeMap<i32, Vec<u8>>,
 }
 
 impl BaselineRewriter {
@@ -298,6 +304,7 @@ impl BaselineRewriter {
 			msg::SVC_CLEAR_ALL_STRING_TABLES => {
 				self.tables.clear();
 				self.removed_slots.clear();
+				self.baseline_keys.clear();
 				Ok(None)
 			}
 			msg::SVC_CREATE_STRING_TABLE => {
@@ -307,6 +314,8 @@ impl BaselineRewriter {
 					return Ok(Some(reference.create_payload.clone()));
 				}
 				if format.name == INSTANCE_BASELINE_TABLE {
+					self.removed_slots.clear();
+					self.baseline_keys.clear();
 					let (decoded_bytes, count, compressed) = decode_create_data(&message.payload)?;
 					let (stream, kept_count) =
 						self.rewrite_baseline_stream(&decoded_bytes, count, &format, &mut transform)?;
@@ -374,10 +383,13 @@ impl BaselineRewriter {
 				"instancebaseline entry has negative index {}",
 				entry.index
 			);
-			let (Some(key), Some(val)) = (&entry.key, &entry.value) else {
+			if let Some(key) = &entry.key {
+				self.baseline_keys.insert(entry.index, key.full.clone());
+			}
+			let (Some(key_bytes), Some(val)) = (self.baseline_keys.get(&entry.index), &entry.value) else {
 				bail!("instancebaseline entry {} missing key or value", entry.index);
 			};
-			match transform(&key.full, &val.data()?)? {
+			match transform(key_bytes, &val.data()?)? {
 				BaselineDecision::Drop => {
 					self.removed_slots.insert(entry.index);
 				}
