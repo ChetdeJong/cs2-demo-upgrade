@@ -1,4 +1,6 @@
 use crate::demo::bits::{BitReader, BitWriter};
+use crate::demo::packet::{field, msg};
+use crate::demo::{netmsg, pb};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashSet;
 
@@ -231,4 +233,55 @@ pub(crate) fn append_missing(stored: &[u8], additions: &[String]) -> Result<(Vec
 	let added = missing.len() as u64;
 	manifest.files.extend(missing);
 	Ok((wrap(&manifest.encode()?), added))
+}
+
+pub(crate) fn field_for(msg_type: u32) -> Option<u32> {
+	match msg_type {
+		msg::SVC_SERVER_INFO => Some(field::SERVER_INFO_GAME_SESSION_MANIFEST),
+		msg::NET_SPAWN_GROUP_LOAD => Some(field::SPAWN_GROUP_LOAD_MANIFEST),
+		msg::NET_SPAWN_GROUP_MANIFEST_UPDATE => Some(field::SPAWN_GROUP_MANIFEST_UPDATE_MANIFEST),
+		_ => None,
+	}
+}
+
+pub(crate) fn rewrite_field(msg: &[u8], number: u32, edit: impl Fn(&str) -> Edit) -> Result<Option<Vec<u8>>> {
+	let Some(stored) = pb::get_bytes(msg, number)? else {
+		return Ok(None);
+	};
+	let Some((rewritten, _)) = rewrite(stored, edit)? else {
+		return Ok(None);
+	};
+	Ok(Some(pb::set_bytes(msg, number, &rewritten)?.0))
+}
+
+pub(crate) fn rewrite_spawn_groups(data: &[u8], edit: impl Fn(&str) -> Edit) -> Result<Option<Vec<u8>>> {
+	let mut changed = false;
+	let mut out = Vec::with_capacity(data.len());
+	for fl in pb::fields(data) {
+		let fl = fl?;
+		let rewritten = match (fl.number, fl.bytes()) {
+			(field::SPAWN_GROUPS_MSGS, Some(entry_bytes)) => {
+				let mut stream = netmsg::split(entry_bytes)?;
+				let mut entry_changed = false;
+				for message in &mut stream.messages {
+					if let Some(tag) = field_for(message.msg_type)
+						&& let Some(payload) = rewrite_field(&message.payload, tag, &edit)?
+					{
+						message.payload = payload.into();
+						entry_changed = true;
+					}
+				}
+				entry_changed.then(|| netmsg::join(&stream))
+			}
+			_ => None,
+		};
+		match rewritten {
+			Some(bytes) => {
+				changed = true;
+				pb::write_bytes_field(&mut out, fl.number, &bytes);
+			}
+			None => out.extend_from_slice(fl.raw),
+		}
+	}
+	Ok(changed.then_some(out))
 }

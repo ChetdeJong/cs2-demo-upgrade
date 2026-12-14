@@ -33,15 +33,6 @@ const HIT_BONES_14155: [i32; 28] = [
 	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 14, 15, 15, 16, 4, 4, 4, 4, 17, 18, 19, 20, 21, 22,
 ];
 
-pub(super) fn manifest_field_for(msg_type: u32) -> Option<u32> {
-	match msg_type {
-		msg::SVC_SERVER_INFO => Some(field::SERVER_INFO_GAME_SESSION_MANIFEST),
-		msg::NET_SPAWN_GROUP_LOAD => Some(field::SPAWN_GROUP_LOAD_MANIFEST),
-		msg::NET_SPAWN_GROUP_MANIFEST_UPDATE => Some(field::SPAWN_GROUP_MANIFEST_UPDATE_MANIFEST),
-		_ => None,
-	}
-}
-
 #[derive(Default, Debug)]
 pub struct Report {
 	pub frames: usize,
@@ -295,65 +286,29 @@ impl<'a> Port14155<'a> {
 		})
 	}
 
-	fn rewrite_manifest(&mut self, stored: &[u8]) -> Result<Option<Vec<u8>>> {
+	fn edit_manifest_path(&self, path: &str) -> Edit {
+		let id = resource::resource_id(path.strip_suffix("_c").unwrap_or(path));
+		if let Some(new_path) = self.target.remap.path_map.get(&id) {
+			Edit::Rename(new_path.clone())
+		} else if path.starts_with(MOVED_MODEL_PREFIX) && !self.target.remap.known_ids.contains(&id) {
+			Edit::Drop
+		} else {
+			Edit::Keep
+		}
+	}
+
+	fn rewrite_manifest_field(&self, msg: &[u8], number: u32) -> Result<Option<Vec<u8>>> {
 		if self.target.remap.path_map.is_empty() {
 			return Ok(None);
 		}
-		let path_map = &self.target.remap.path_map;
-		let known_ids = &self.target.remap.known_ids;
-		let rewritten = manifest::rewrite(stored, |p| {
-			let id = resource::resource_id(p.strip_suffix("_c").unwrap_or(p));
-			if let Some(new_path) = path_map.get(&id) {
-				Edit::Rename(new_path.clone())
-			} else if p.starts_with(MOVED_MODEL_PREFIX) && !known_ids.contains(&id) {
-				Edit::Drop
-			} else {
-				Edit::Keep
-			}
-		})?;
-		Ok(rewritten.map(|(bytes, _)| bytes))
+		manifest::rewrite_field(msg, number, |p| self.edit_manifest_path(p))
 	}
 
-	fn rewrite_manifest_field(&mut self, msg: &[u8], number: u32) -> Result<Option<Vec<u8>>> {
-		let Some(stored) = pb::get_bytes(msg, number)? else {
+	fn rewrite_spawn_groups(&self, data: &[u8]) -> Result<Option<Vec<u8>>> {
+		if self.target.remap.path_map.is_empty() {
 			return Ok(None);
-		};
-		let Some(rewritten) = self.rewrite_manifest(stored)? else {
-			return Ok(None);
-		};
-		Ok(Some(pb::set_bytes(msg, number, &rewritten)?.0))
-	}
-
-	fn rewrite_spawn_groups(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>> {
-		let mut changed = false;
-		let mut out = Vec::with_capacity(data.len());
-		for fl in pb::fields(data) {
-			let fl = fl?;
-			let rewritten = match (fl.number, fl.bytes()) {
-				(field::SPAWN_GROUPS_MSGS, Some(entry_bytes)) => {
-					let mut stream = netmsg::split(entry_bytes)?;
-					let mut entry_changed = false;
-					for message in &mut stream.messages {
-						if let Some(tag) = manifest_field_for(message.msg_type)
-							&& let Some(payload) = self.rewrite_manifest_field(&message.payload, tag)?
-						{
-							message.payload = payload.into();
-							entry_changed = true;
-						}
-					}
-					entry_changed.then(|| netmsg::join(&stream))
-				}
-				_ => None,
-			};
-			match rewritten {
-				Some(bytes) => {
-					changed = true;
-					pb::write_bytes_field(&mut out, fl.number, &bytes);
-				}
-				None => out.extend_from_slice(fl.raw),
-			}
 		}
-		Ok(changed.then_some(out))
+		manifest::rewrite_spawn_groups(data, |p| self.edit_manifest_path(p))
 	}
 
 	fn patch_file_header(&mut self, data: &[u8]) -> Result<Vec<u8>> {
@@ -621,8 +576,8 @@ impl<'a> Port14155<'a> {
 		for message in &mut stream.messages {
 			let replacement = match message.msg_type {
 				msg::SVC_SERVER_INFO => Some(self.patch_server_info(&message.payload)?),
-				msg_type if manifest_field_for(msg_type).is_some() => {
-					let tag = manifest_field_for(msg_type).unwrap();
+				msg_type if manifest::field_for(msg_type).is_some() => {
+					let tag = manifest::field_for(msg_type).unwrap();
 					self.rewrite_manifest_field(&message.payload, tag)?
 				}
 				msg::SVC_CLEAR_ALL_STRING_TABLES | msg::SVC_CREATE_STRING_TABLE | msg::SVC_UPDATE_STRING_TABLE

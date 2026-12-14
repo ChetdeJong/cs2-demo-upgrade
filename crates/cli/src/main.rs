@@ -130,8 +130,8 @@ fn format_14089_stats(report: &port_14089::Report) -> String {
 
 fn format_14130_stats(report: &port_14130::Report) -> String {
 	format!(
-		"port14130: frames {}, models replaced {}, models injected {}",
-		report.frames, report.models_replaced, report.models_injected
+		"port14130: frames {}, models replaced {}",
+		report.frames, report.models_replaced
 	)
 }
 

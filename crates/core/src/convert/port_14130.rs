@@ -1,16 +1,18 @@
 use crate::assets;
-use crate::codec::{self, Bits, Command, EntityClasses, FieldValue, Path, Schema};
+use crate::codec::{self, Bits, Command, EntityClasses, Path, Schema};
 use crate::convert::bench::{StageTimings, Timer};
 use crate::convert::common::get_or_init_once;
-use crate::convert::field_ops::{self, FieldEditor};
+use crate::convert::field_ops;
+use crate::convert::manifest;
 use crate::convert::pipeline::{Stage, StageAction, StreamFrame};
 use crate::convert::resource;
 use crate::convert::schema_map::NamedSchema;
-use crate::convert::string_tables::{BaselineEvent, BaselineObserver};
+use crate::convert::string_tables::{self, BaselineDecision, BaselineRewriter};
 use crate::demo::packet::{self, field, msg};
 use crate::demo::{NetMessage, cmd, netmsg, pb};
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub(crate) const SOURCE_LAST: i32 = 14129;
@@ -20,21 +22,26 @@ const TARGET_PATCH: u32 = 14130;
 pub struct Report {
 	pub frames: usize,
 	pub models_replaced: u64,
-	pub models_injected: u64,
 }
 
-fn phase2_to_plain_map() -> Result<&'static HashMap<u64, u64>> {
-	static MAP: OnceLock<Result<HashMap<u64, u64>, String>> = OnceLock::new();
-	get_or_init_once(&MAP, || {
-		Ok(assets::phase2_weapons_14089()?
-			.into_iter()
-			.map(|stem| {
-				(
-					resource::resource_id(&format!("phase2/weapons/models/{stem}_ag2.vmdl")),
-					resource::resource_id(&format!("weapons/models/{stem}.vmdl")),
-				)
-			})
-			.collect())
+struct Phase2Maps {
+	ids: HashMap<u64, u64>,
+	paths: HashMap<u64, String>,
+}
+
+fn phase2_maps() -> Result<&'static Phase2Maps> {
+	static MAPS: OnceLock<Result<Phase2Maps, String>> = OnceLock::new();
+	get_or_init_once(&MAPS, || {
+		let mut ids = HashMap::new();
+		let mut paths = HashMap::new();
+		for stem in assets::phase2_weapons_14089()? {
+			let old_path = format!("phase2/weapons/models/{stem}_ag2.vmdl");
+			let new_path = format!("weapons/models/{stem}.vmdl");
+			let old_id = resource::resource_id(&old_path);
+			ids.insert(old_id, resource::resource_id(&new_path));
+			paths.insert(old_id, new_path);
+		}
+		Ok(Phase2Maps { ids, paths })
 	})
 }
 
@@ -69,69 +76,13 @@ impl<'a> ModelFieldCache<'a> {
 		self.by_class[idx] = Some(path);
 		path
 	}
-
-	fn is_model(&mut self, class_id: u32, path: &Path) -> bool {
-		self.model_path(class_id) == Some(*path)
-	}
-}
-
-// Tracks classes whose active `instancebaseline` holds a `phase2` weapon model,
-// storing the plain model `FieldValue` to inject on creates that omit `m_hModel`.
-#[derive(Default)]
-struct InheritedModels {
-	observer: BaselineObserver,
-	fields: BTreeMap<u32, FieldValue>,
-}
-
-impl InheritedModels {
-	fn observe(
-		&mut self,
-		message: &NetMessage,
-		schema: &Schema,
-		models: &mut ModelFieldCache<'_>,
-		phase2_to_plain: &HashMap<u64, u64>,
-	) -> Result<()> {
-		self.observer.observe_message(message, |event| match event {
-			BaselineEvent::Cleared => {
-				self.fields.clear();
-				Ok(())
-			}
-			BaselineEvent::Entry { key, data } => {
-				// Skip alternate baselines (`<class>:<alt>`); creates inherit the default `<class>` baseline.
-				let Some(class_id) = std::str::from_utf8(key).ok().and_then(|s| s.parse::<u32>().ok()) else {
-					return Ok(());
-				};
-				let (fields, _) = codec::decode_fields(schema, class_id, data)?;
-				let plain = fields
-					.iter()
-					.find(|f| models.is_model(class_id, &f.path))
-					.and_then(|f| {
-						phase2_to_plain
-							.get(&field_ops::read_resource_id(&f.value))
-							.map(|&plain_id| FieldValue {
-								path: f.path,
-								value: Bits::varint(plain_id),
-							})
-					});
-				match plain {
-					Some(fv) => {
-						self.fields.insert(class_id, fv);
-					}
-					None => {
-						self.fields.remove(&class_id);
-					}
-				}
-				Ok(())
-			}
-		})
-	}
 }
 
 pub(crate) struct Port14130<'a> {
 	schema: &'a Schema,
 	models: ModelFieldCache<'a>,
-	phase2_to_plain: &'static HashMap<u64, u64>,
-	inherited: InheritedModels,
+	phase2: &'static Phase2Maps,
+	baselines: BaselineRewriter,
 	live_classes: EntityClasses,
 	headers_patched: usize,
 	server_infos_patched: usize,
@@ -143,8 +94,8 @@ impl<'a> Port14130<'a> {
 		Ok(Self {
 			schema,
 			models: ModelFieldCache::new(named, schema.classes.len()),
-			phase2_to_plain: phase2_to_plain_map()?,
-			inherited: InheritedModels::default(),
+			phase2: phase2_maps()?,
+			baselines: BaselineRewriter::default(),
 			live_classes: EntityClasses::default(),
 			headers_patched: 0,
 			server_infos_patched: 0,
@@ -159,6 +110,43 @@ impl<'a> Port14130<'a> {
 		Ok(patched)
 	}
 
+	// Creates inherit `m_hModel` from the baseline, so a `phase2` model there would reach every create that omits it.
+	fn rewrite_baseline(&mut self, key: &[u8], data: &[u8]) -> Result<BaselineDecision> {
+		let (class_id, _) = string_tables::parse_baseline_key(key)?;
+		let keep = || BaselineDecision::Replace {
+			key: key.to_vec(),
+			data: data.to_vec(),
+		};
+		let Some(model_path) = self.models.model_path(class_id) else {
+			return Ok(keep());
+		};
+		let (mut fields, _) = codec::decode_fields(self.schema, class_id, data)?;
+		let Some(fv) = fields.iter_mut().find(|f| f.path == model_path) else {
+			return Ok(keep());
+		};
+		let Some(&plain_id) = self.phase2.ids.get(&field_ops::read_resource_id(&fv.value)) else {
+			return Ok(keep());
+		};
+		fv.value = Bits::varint(plain_id);
+		self.report.models_replaced += 1;
+		Ok(BaselineDecision::Replace {
+			key: key.to_vec(),
+			data: codec::encode_fields(&fields, None)?,
+		})
+	}
+
+	fn rewrite_snapshot(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+		string_tables::rewrite_snapshot(bytes, false, &[], |k, v| self.rewrite_baseline(k, v))
+	}
+
+	fn edit_manifest_path(&self, path: &str) -> manifest::Edit {
+		let id = resource::resource_id(path.strip_suffix("_c").unwrap_or(path));
+		match self.phase2.paths.get(&id) {
+			Some(plain) => manifest::Edit::Rename(plain.clone()),
+			None => manifest::Edit::Keep,
+		}
+	}
+
 	fn port_packet_frame(
 		&mut self,
 		frame: &mut StreamFrame<'_>,
@@ -167,26 +155,52 @@ impl<'a> Port14130<'a> {
 		let frame_cmd = frame.cmd();
 		let is_full_packet = frame_cmd == cmd::FULL_PACKET;
 		let t_dec = Timer::start();
-		let data = frame.data()?;
+		let mut data = Cow::Borrowed(frame.data()?);
 		timings.add_decompress(t_dec);
+		if is_full_packet && let Some(snapshot) = pb::get_bytes(&data, field::FULL_PACKET_STRING_TABLE)? {
+			let patched = self.rewrite_snapshot(snapshot)?;
+			if patched != snapshot {
+				data = Cow::Owned(pb::set_bytes(&data, field::FULL_PACKET_STRING_TABLE, &patched)?.0);
+			}
+		}
 		let t_split = Timer::start();
-		let mut stream = netmsg::split(packet::stream(frame_cmd, data)?)?;
+		let mut stream = netmsg::split(packet::stream(frame_cmd, &data)?)?;
 		timings.add_packet_split(t_split);
 		let mut changed = false;
 
 		for message in &mut stream.messages {
-			if !is_full_packet {
-				self.inherited
-					.observe(message, self.schema, &mut self.models, self.phase2_to_plain)?;
-			}
 			match message.msg_type {
 				msg::SVC_SERVER_INFO => {
 					let (patched, replaced) =
 						pb::set_varint(&message.payload, field::SERVER_INFO_PROTOCOL, u64::from(TARGET_PATCH))?;
 					ensure!(replaced == 1, "svc_ServerInfo has {replaced} protocol fields");
+					let patched = manifest::rewrite_field(&patched, field::SERVER_INFO_GAME_SESSION_MANIFEST, |p| {
+						self.edit_manifest_path(p)
+					})?
+					.unwrap_or(patched);
 					message.payload = patched.into();
 					self.server_infos_patched += 1;
 					changed = true;
+				}
+				msg_type if manifest::field_for(msg_type).is_some() => {
+					let tag = manifest::field_for(msg_type).unwrap();
+					if let Some(patched) =
+						manifest::rewrite_field(&message.payload, tag, |p| self.edit_manifest_path(p))?
+					{
+						message.payload = patched.into();
+						changed = true;
+					}
+				}
+				msg::SVC_CLEAR_ALL_STRING_TABLES | msg::SVC_CREATE_STRING_TABLE | msg::SVC_UPDATE_STRING_TABLE
+					if !is_full_packet =>
+				{
+					let mut baselines = std::mem::take(&mut self.baselines);
+					let result = baselines.rewrite_message(message, false, &[], |k, v| self.rewrite_baseline(k, v));
+					self.baselines = baselines;
+					if let Some(patched) = result? {
+						message.payload = patched.into();
+						changed = true;
+					}
 				}
 				msg::SVC_PACKET_ENTITIES => {
 					if let Some(patched) = self.port_entity_message(message, is_full_packet, timings)? {
@@ -200,8 +214,10 @@ impl<'a> Port14130<'a> {
 
 		if changed {
 			let t_join = Timer::start();
-			let out = packet::with_stream(frame_cmd, data, &netmsg::join(&stream))?;
+			let out = packet::with_stream(frame_cmd, &data, &netmsg::join(&stream))?;
 			timings.add_packet_join(t_join);
+			Ok(Some(out))
+		} else if let Cow::Owned(out) = data {
 			Ok(Some(out))
 		} else {
 			Ok(None)
@@ -227,14 +243,13 @@ impl<'a> Port14130<'a> {
 		let t_map = Timer::start();
 		let mut touched = false;
 		for entry in &mut decoded.entries {
-			let (class_id, fields, is_create) = match &mut entry.command {
-				Command::Create { class_id, fields, .. } => (*class_id, fields, true),
+			let (class_id, fields) = match &mut entry.command {
+				Command::Create { class_id, fields, .. } => (*class_id, fields),
 				Command::Update { fields, .. } => (
 					state
 						.get(entry.index)
 						.with_context(|| format!("update of entity {}, which is not live", entry.index))?,
 					fields,
-					false,
 				),
 				_ => continue,
 			};
@@ -242,23 +257,13 @@ impl<'a> Port14130<'a> {
 			let Some(model_path) = self.models.model_path(class_id) else {
 				continue;
 			};
-			let mut has_model = false;
 			if let Ok(idx) = fields.binary_search_by(|f| f.path.as_slice().cmp(model_path.as_slice())) {
-				has_model = true;
 				let fv = &mut fields[idx];
-				if let Some(&plain_id) = self.phase2_to_plain.get(&field_ops::read_resource_id(&fv.value)) {
+				if let Some(&plain_id) = self.phase2.ids.get(&field_ops::read_resource_id(&fv.value)) {
 					fv.value = Bits::varint(plain_id);
 					touched = true;
 					self.report.models_replaced += 1;
 				}
-			}
-			if is_create
-				&& !has_model
-				&& let Some(plain) = self.inherited.fields.get(&class_id)
-			{
-				FieldEditor::new(fields).upsert(plain.path, plain.value.clone());
-				touched = true;
-				self.report.models_injected += 1;
 			}
 		}
 
@@ -316,6 +321,13 @@ impl Stage for Port14130<'_> {
 		let frame_cmd = frame.cmd();
 		if frame_cmd == cmd::FILE_HEADER {
 			Ok(StageAction::Replace(self.patch_file_header(frame.data()?)?))
+		} else if frame_cmd == cmd::STRING_TABLES {
+			Ok(StageAction::Replace(self.rewrite_snapshot(frame.data()?)?))
+		} else if frame_cmd == cmd::SPAWN_GROUPS {
+			match manifest::rewrite_spawn_groups(frame.data()?, |p| self.edit_manifest_path(p))? {
+				Some(bytes) => Ok(StageAction::Replace(bytes)),
+				None => Ok(StageAction::Pass),
+			}
 		} else if packet::carries_messages(frame_cmd) {
 			match self.port_packet_frame(frame, timings)? {
 				Some(bytes) => Ok(StageAction::Replace(bytes)),

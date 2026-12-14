@@ -1,5 +1,5 @@
 use super::TARGET_PATCH;
-use super::port::{MOVED_MODEL_PREFIX, TargetBundle, manifest_field_for};
+use super::port::{MOVED_MODEL_PREFIX, TargetBundle};
 use super::recipe::{self, MAX_RECIPE_SLOTS, RecipePaths, TopoTask};
 use crate::assets::Remap14155;
 use crate::assets::ag2::WORLDMODEL_RESOURCE_COUNT;
@@ -360,7 +360,7 @@ pub fn check_output(src: &Demo<'_>, out: &Demo<'_>) -> Result<()> {
 					if let (field::SPAWN_GROUPS_MSGS, Some(entry_bytes)) = (fl.number, fl.bytes()) {
 						let stream = netmsg::split(entry_bytes).with_context(ctx)?;
 						for message in &stream.messages {
-							if let Some(tag) = manifest_field_for(message.msg_type)
+							if let Some(tag) = manifest::field_for(message.msg_type)
 								&& let Some(manifest_bytes) = pb::get_bytes(&message.payload, tag).with_context(ctx)?
 							{
 								check_manifest(manifest_bytes, &target.remap).with_context(ctx)?;
@@ -393,7 +393,7 @@ pub fn check_output(src: &Demo<'_>, out: &Demo<'_>) -> Result<()> {
 							_ => {}
 						}
 					}
-					if let Some(manifest_tag) = manifest_field_for(message.msg_type)
+					if let Some(manifest_tag) = manifest::field_for(message.msg_type)
 						&& let Some(manifest_bytes) = pb::get_bytes(&message.payload, manifest_tag)?
 					{
 						check_manifest(manifest_bytes, &target.remap).with_context(ctx)?;

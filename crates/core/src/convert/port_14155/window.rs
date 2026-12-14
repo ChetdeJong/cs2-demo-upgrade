@@ -2,13 +2,14 @@
 
 use super::ag2_symbols::FiredParticle;
 use super::effects;
-use super::port::{Port14155, TargetBundle, encode_packet_entities_msg, manifest_field_for};
+use super::port::{Port14155, TargetBundle, encode_packet_entities_msg};
 use super::recipe::RecipeScratch;
 use super::tracker::{Ag2Tracker, ApplyCtx, MAX_DT_SECS, MIN_DT_SECS, PawnPaths, PawnState};
 use super::weapons::{TICK_RATE_HZ, WeaponPaths, WeaponState, weapon_paths_for};
 use crate::codec::{self, Bits, Command, EntityClasses, Entry, FieldValue};
 use crate::convert::bench::{StageTimings, Timer};
 use crate::convert::field_ops;
+use crate::convert::manifest;
 use crate::convert::pipeline::{Stage, StageAction, StreamFrame};
 use crate::convert::pool::WorkerPool;
 use crate::demo::packet::{self, field, msg};
@@ -469,7 +470,7 @@ impl<'a, 'src> Windowed14155<'a, 'src> {
 				| msg::GE_SOURCE1_LEGACY_GAME_EVENT_LIST => {
 					is_control_barrier = true;
 				}
-				other if manifest_field_for(other).is_some() => {
+				other if manifest::field_for(other).is_some() => {
 					is_control_barrier = true;
 				}
 				_ => {}
