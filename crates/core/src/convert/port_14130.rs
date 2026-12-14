@@ -1,5 +1,5 @@
 use crate::assets;
-use crate::codec::{self, Bits, Command, EntityClasses, Path, Schema};
+use crate::codec::{self, Bits, Command, DecodeScratch, EntityClasses, Path, Schema};
 use crate::convert::bench::{StageTimings, Timer};
 use crate::convert::common::get_or_init_once;
 use crate::convert::field_ops;
@@ -84,6 +84,7 @@ pub(crate) struct Port14130<'a> {
 	phase2: &'static Phase2Maps,
 	baselines: BaselineRewriter,
 	live_classes: EntityClasses,
+	decode_scratch: DecodeScratch,
 	headers_patched: usize,
 	server_infos_patched: usize,
 	report: Report,
@@ -97,6 +98,7 @@ impl<'a> Port14130<'a> {
 			phase2: phase2_maps()?,
 			baselines: BaselineRewriter::default(),
 			live_classes: EntityClasses::default(),
+			decode_scratch: DecodeScratch::default(),
 			headers_patched: 0,
 			server_infos_patched: 0,
 			report: Report::default(),
@@ -237,7 +239,12 @@ impl<'a> Port14130<'a> {
 			std::mem::take(&mut self.live_classes)
 		};
 		let t_edec = Timer::start();
-		let mut decoded = field_ops::decode_packet_entities(self.schema, &mut state, &message.payload)?;
+		let mut decoded = field_ops::decode_packet_entities_cached(
+			self.schema,
+			&mut state,
+			&message.payload,
+			&mut self.decode_scratch,
+		)?;
 		timings.add_entity_decode(t_edec);
 
 		let t_map = Timer::start();

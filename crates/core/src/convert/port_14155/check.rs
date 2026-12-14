@@ -338,6 +338,7 @@ pub fn check_output(src: &Demo<'_>, out: &Demo<'_>) -> Result<()> {
 	let mut is_model_field: FastMap<(u32, Path), bool> = FastMap::default();
 	let mut weapon_h_seq: FastMap<u32, Option<Path>> = FastMap::default();
 	let mut live_classes = EntityClasses::default();
+	let mut scratch = codec::DecodeScratch::default();
 	let mut live_recipes: BTreeMap<i32, PawnRecipeState> = BTreeMap::new();
 	let mut tables: Vec<TableFormat> = Vec::new();
 	let mut seek_table: Option<SeekTable> = None;
@@ -464,8 +465,13 @@ pub fn check_output(src: &Demo<'_>, out: &Demo<'_>) -> Result<()> {
 								std::mem::take(&mut live_classes)
 							};
 							let before_pvs = (!is_full_packet).then(|| state.clone());
-							let decoded = field_ops::decode_packet_entities(&schema, &mut state, &message.payload)
-								.with_context(ctx)?;
+							let decoded = field_ops::decode_packet_entities_cached(
+								&schema,
+								&mut state,
+								&message.payload,
+								&mut scratch,
+							)
+							.with_context(ctx)?;
 							if let Some(before) = &before_pvs {
 								ensure!(
 									before.first_out_of_pvs(&decoded.entries).is_none(),
