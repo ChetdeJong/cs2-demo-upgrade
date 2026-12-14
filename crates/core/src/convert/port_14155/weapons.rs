@@ -405,7 +405,6 @@ pub(super) struct WeaponBaseline {
 pub(super) struct WeaponAction {
 	pub(super) action: SymbolId,
 	pub(super) attack_type: SymbolId,
-	pub(super) reload_stage: SymbolId,
 	pub(super) reset_this_tick: bool,
 	timeout: f32,
 	pub(super) pending_mag_drop: Option<(f32, i32)>,
@@ -417,7 +416,6 @@ impl WeaponAction {
 		Self {
 			action: syms.action_idle,
 			attack_type: syms.empty,
-			reload_stage: syms.empty,
 			reset_this_tick: false,
 			timeout: 0.0,
 			pending_mag_drop: None,
@@ -425,14 +423,13 @@ impl WeaponAction {
 		}
 	}
 
-	fn trigger(&mut self, action: SymbolId, attack_type: SymbolId, reload_stage: SymbolId, timeout: f32) {
+	fn trigger(&mut self, action: SymbolId, attack_type: SymbolId, timeout: f32) {
 		if self.action != action {
 			self.pending_mag_drop = None;
 			self.mag_dropped_this_reload = false;
 		}
 		self.action = action;
 		self.attack_type = attack_type;
-		self.reload_stage = reload_stage;
 		self.reset_this_tick = true;
 		self.timeout = timeout;
 	}
@@ -449,6 +446,7 @@ pub(super) struct WeaponState {
 	pub(super) reserve_ammo: i32,
 	cz75_full_reserve: i32,
 	pub(super) in_reload: bool,
+	pub(super) reload_outro: bool,
 	pub(super) silencer_on: Option<bool>,
 	pub(super) started_arming: bool,
 	pin_pulled: bool,
@@ -487,6 +485,7 @@ impl WeaponState {
 			reserve_ammo: base.reserve_ammo.unwrap_or(0),
 			cz75_full_reserve,
 			in_reload: false,
+			reload_outro: false,
 			silencer_on: base.silencer_on,
 			started_arming: false,
 			pin_pulled: false,
@@ -584,7 +583,7 @@ impl WeaponState {
 		}
 
 		if self.started_arming && !prev_arming {
-			self.action.trigger(syms.action_c4_plant, syms.empty, syms.empty, 4.0);
+			self.action.trigger(syms.action_c4_plant, syms.empty, 4.0);
 			return Ok(());
 		} else if !self.started_arming && prev_arming {
 			self.action = WeaponAction::idle(syms);
@@ -599,17 +598,15 @@ impl WeaponState {
 			} else {
 				syms.action_silencer_detach
 			};
-			self.action.trigger(act, syms.empty, syms.empty, 2.0);
+			self.action.trigger(act, syms.empty, 2.0);
 			return Ok(());
 		}
 
 		if self.throw_time > 0.0 && prev_throw == 0.0 {
-			self.action
-				.trigger(syms.action_attack, syms.attack_grenade_throw, syms.empty, 0.7);
+			self.action.trigger(syms.action_attack, syms.attack_grenade_throw, 0.7);
 			return Ok(());
 		} else if self.pin_pulled && !prev_pin {
-			self.action
-				.trigger(syms.action_attack, syms.attack_grenade_charge, syms.empty, 0.8);
+			self.action.trigger(syms.action_attack, syms.attack_grenade_charge, 0.8);
 			return Ok(());
 		} else if !self.pin_pulled && prev_pin && self.throw_time == 0.0 {
 			self.action = WeaponAction::idle(syms);
@@ -617,9 +614,10 @@ impl WeaponState {
 		}
 
 		if self.in_reload && !prev_reload {
-			let already_reloading = self.action.action == syms.action_reload && self.action.reload_stage == syms.empty;
+			let already_reloading = self.action.action == syms.action_reload && !self.reload_outro;
 			if !already_reloading {
-				self.action.trigger(syms.action_reload, syms.empty, syms.empty, 5.0);
+				self.reload_outro = false;
+				self.action.trigger(syms.action_reload, syms.empty, 5.0);
 				self.arm_mag_drop();
 			}
 		} else if self.is_active
@@ -627,7 +625,7 @@ impl WeaponState {
 				|| (self.last_shot_time > prev_shot && !self.in_reload))
 		{
 			self.action
-				.trigger(syms.action_attack, syms.attack_gun_primaryfire, syms.empty, 2.0);
+				.trigger(syms.action_attack, syms.attack_gun_primaryfire, 2.0);
 		}
 		Ok(())
 	}
@@ -643,11 +641,11 @@ impl WeaponState {
 			}
 			WPN_STATE_SHOOT => {
 				self.action
-					.trigger(syms.action_attack, syms.attack_gun_primaryfire, syms.empty, 2.0);
+					.trigger(syms.action_attack, syms.attack_gun_primaryfire, 2.0);
 			}
 			WPN_STATE_SHOOT_SECONDARY => {
 				self.action
-					.trigger(syms.action_attack, syms.attack_gun_secondaryfire, syms.empty, 2.0);
+					.trigger(syms.action_attack, syms.attack_gun_secondaryfire, 2.0);
 			}
 			WPN_STATE_SHOOT_CHARGE => {
 				let atk = if self.meta.weapon_type == "weapon_revolver" {
@@ -655,49 +653,45 @@ impl WeaponState {
 				} else {
 					syms.attack_gun_primaryfire
 				};
-				self.action.trigger(syms.action_attack, atk, syms.empty, 2.0);
+				self.action.trigger(syms.action_attack, atk, 2.0);
 			}
 			WPN_STATE_PULL_PIN => {
-				self.action
-					.trigger(syms.action_attack, syms.attack_grenade_charge, syms.empty, 0.8);
+				self.action.trigger(syms.action_attack, syms.attack_grenade_charge, 0.8);
 			}
 			WPN_STATE_GRENADE_READY => {
 				self.action.action = syms.action_attack;
 				self.action.attack_type = syms.attack_grenade_ready;
-				self.action.reload_stage = syms.empty;
 				self.action.timeout = 0.0;
 			}
 			WPN_STATE_THROW => {
-				self.action
-					.trigger(syms.action_attack, syms.attack_grenade_throw, syms.empty, 0.7);
+				self.action.trigger(syms.action_attack, syms.attack_grenade_throw, 0.7);
 			}
 			WPN_STATE_C4_PLANT => {
 				if self.meta.weapon_type == "weapon_healthshot" {
-					self.action
-						.trigger(syms.action_healthshot_inject, syms.empty, syms.empty, 2.0);
+					self.action.trigger(syms.action_healthshot_inject, syms.empty, 2.0);
 				} else {
-					self.action.trigger(syms.action_c4_plant, syms.empty, syms.empty, 4.0);
+					self.action.trigger(syms.action_c4_plant, syms.empty, 4.0);
 				}
 			}
 			WPN_STATE_KNIFE_PRIMARY_HIT => {
 				self.action
-					.trigger(syms.action_attack, syms.attack_knife_lighthit, syms.empty, 0.95);
+					.trigger(syms.action_attack, syms.attack_knife_lighthit, 0.95);
 			}
 			WPN_STATE_KNIFE_PRIMARY_MISS => {
 				self.action
-					.trigger(syms.action_attack, syms.attack_knife_lightmiss, syms.empty, 0.95);
+					.trigger(syms.action_attack, syms.attack_knife_lightmiss, 0.95);
 			}
 			WPN_STATE_KNIFE_SECONDARY_HIT => {
 				self.action
-					.trigger(syms.action_attack, syms.attack_knife_heavyhit, syms.empty, 0.95);
+					.trigger(syms.action_attack, syms.attack_knife_heavyhit, 0.95);
 			}
 			WPN_STATE_KNIFE_SECONDARY_MISS => {
 				self.action
-					.trigger(syms.action_attack, syms.attack_knife_heavymiss, syms.empty, 0.95);
+					.trigger(syms.action_attack, syms.attack_knife_heavymiss, 0.95);
 			}
 			WPN_STATE_KNIFE_BACKSTAB => {
 				self.action
-					.trigger(syms.action_attack, syms.attack_knife_heavybackstab, syms.empty, 0.95);
+					.trigger(syms.action_attack, syms.attack_knife_heavybackstab, 0.95);
 			}
 			WPN_STATE_SILENCER_ATTACH | WPN_STATE_SILENCER_DETACH => {
 				let act = match (prev_silencer != self.silencer_on, self.silencer_on) {
@@ -706,25 +700,25 @@ impl WeaponState {
 					_ if state == WPN_STATE_SILENCER_ATTACH => syms.action_silencer_attach,
 					_ => syms.action_silencer_detach,
 				};
-				self.action.trigger(act, syms.empty, syms.empty, 2.0);
+				self.action.trigger(act, syms.empty, 2.0);
 			}
 			WPN_STATE_RELOAD => {
-				let already_reloading =
-					self.action.action == syms.action_reload && self.action.reload_stage == syms.empty;
-				self.action.trigger(syms.action_reload, syms.empty, syms.empty, 5.0);
+				let already_reloading = self.action.action == syms.action_reload && !self.reload_outro;
+				self.reload_outro = false;
+				self.action.trigger(syms.action_reload, syms.empty, 5.0);
 				if !already_reloading {
 					self.arm_mag_drop();
 				}
 			}
 			WPN_STATE_RELOAD_OUTRO => {
 				self.action.action = syms.action_reload;
-				self.action.reload_stage = syms.reload_stage_outro;
+				self.reload_outro = true;
 				self.action.timeout = 5.0;
 				self.action.pending_mag_drop = None;
 				self.action.mag_dropped_this_reload = false;
 			}
 			WPN_STATE_INSPECT => {
-				self.action.trigger(syms.action_inspect, syms.empty, syms.empty, 4.0);
+				self.action.trigger(syms.action_inspect, syms.empty, 4.0);
 			}
 			_ => return false,
 		}

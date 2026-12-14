@@ -364,17 +364,17 @@ pub(super) fn build_ag2_inputs(
 			pawn.deploy_just_started = false;
 		}
 
-		let (act, atk, rstage, started) = if wpn_has_other_action {
-			(
-				w.action.action,
-				w.action.attack_type,
-				w.action.reload_stage,
-				w.action.reset_this_tick,
-			)
+		let (act, atk, started) = if wpn_has_other_action {
+			(w.action.action, w.action.attack_type, w.action.reset_this_tick)
 		} else if pawn.deploying {
-			(syms.action_deploy, syms.empty, syms.empty, pawn.deploy_just_started)
+			(syms.action_deploy, syms.empty, pawn.deploy_just_started)
 		} else {
-			(syms.action_idle, syms.empty, syms.empty, false)
+			(syms.action_idle, syms.empty, false)
+		};
+		let rstage = if w.reload_outro {
+			syms.reload_stage_outro
+		} else {
+			syms.empty
 		};
 
 		inputs.set_id(c.action, act);

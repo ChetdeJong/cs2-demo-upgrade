@@ -50,7 +50,7 @@ const TICK_INTERVAL_SECS: f32 = 1.0 / 64.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WeaponKind {
 	Gun,
-	ShellLoadingGun,
+	ShellLoadingGun { clip_max: u32 },
 	Knife,
 	Grenade,
 	C4,
@@ -66,7 +66,7 @@ struct TickInputs {
 	pin_pulled: Option<bool>,
 	thrown: bool,
 	in_reload: Option<bool>,
-	clip_changed: bool,
+	clip: Option<u32>,
 	hand_switched: bool,
 	inspect_pressed: bool,
 	// Pre-14089 classes with `m_nFireSequenceStartTimeChange` only attack when it updates.
@@ -129,7 +129,7 @@ impl WeaponStateMachine {
 			emitted = self.transition(tick, WeaponState::Holstered, None);
 		} else if self.active && (!was_active || input.hand_switched) {
 			let lead = match kind {
-				WeaponKind::Gun | WeaponKind::ShellLoadingGun => GUN_IDLE_LEAD_TICKS,
+				WeaponKind::Gun | WeaponKind::ShellLoadingGun { .. } => GUN_IDLE_LEAD_TICKS,
 				_ => OTHER_IDLE_LEAD_TICKS,
 			};
 			let deploy_ticks = attack_delta
@@ -190,7 +190,7 @@ impl WeaponStateMachine {
 				attack.and_then(|st| self.transition(tick, st, Some((tick + KNIFE_DURATION_TICKS, WeaponState::Idle))))
 			}
 			WeaponKind::Knife => None,
-			WeaponKind::Gun | WeaponKind::ShellLoadingGun => {
+			WeaponKind::Gun | WeaponKind::ShellLoadingGun { .. } => {
 				let mut emitted = None;
 				if input.shot {
 					let state = if self.fire_event == 1 {
@@ -208,13 +208,31 @@ impl WeaponStateMachine {
 						.map_or(DEFAULT_DEPLOY_TICKS, |d| d - GUN_IDLE_LEAD_TICKS);
 					self.reload_end_tick = tick + ticks;
 					emitted = self.transition(tick, WeaponState::Reload, None);
-				} else if self.state == Some(WeaponState::Reload)
-					&& (reload_ended || (input.clip_changed && kind == WeaponKind::Gun))
-				{
-					let ends = self.reload_end_tick.max(tick + 1);
-					emitted = self.transition(tick, WeaponState::ReloadOutro, Some((ends, WeaponState::Idle)));
-				} else if reload_ended && self.state != Some(WeaponState::ReloadOutro) {
-					emitted = self.transition(tick, WeaponState::Idle, None);
+				} else {
+					match kind {
+						WeaponKind::ShellLoadingGun { clip_max } => {
+							if reload_ended {
+								emitted = if self.state == Some(WeaponState::Reload) {
+									let ends = self.reload_end_tick.max(tick + 1);
+									self.transition(tick, WeaponState::ReloadOutro, Some((ends, WeaponState::Idle)))
+								} else {
+									self.transition(tick, WeaponState::Idle, None)
+								};
+							} else if self.state == Some(WeaponState::Reload) && input.clip == Some(clip_max) {
+								emitted = self.transition(tick, WeaponState::ReloadOutro, None);
+							}
+						}
+						WeaponKind::Gun => {
+							if self.state == Some(WeaponState::Reload) && (reload_ended || input.clip.is_some()) {
+								let ends = self.reload_end_tick.max(tick + 1);
+								emitted =
+									self.transition(tick, WeaponState::ReloadOutro, Some((ends, WeaponState::Idle)));
+							} else if reload_ended && self.state != Some(WeaponState::ReloadOutro) {
+								emitted = self.transition(tick, WeaponState::Idle, None);
+							}
+						}
+						_ => unreachable!(),
+					}
 				}
 				emitted
 			}
@@ -341,8 +359,10 @@ impl<'a> WeaponAnimTracker<'a> {
 				WeaponKind::Knife
 			} else if source_named.find_path(class_id, &["m_bPinPulled"]).is_some() {
 				WeaponKind::Grenade
-			} else if matches!(name, "CWeaponNOVA" | "CWeaponSawedoff" | "CWeaponXM1014") {
-				WeaponKind::ShellLoadingGun
+			} else if name == "CWeaponNOVA" {
+				WeaponKind::ShellLoadingGun { clip_max: 8 }
+			} else if matches!(name, "CWeaponSawedoff" | "CWeaponXM1014") {
+				WeaponKind::ShellLoadingGun { clip_max: 7 }
 			} else {
 				WeaponKind::Gun
 			})
@@ -531,7 +551,7 @@ impl<'a> WeaponAnimTracker<'a> {
 					WeaponInputField::PinPulled => tick_input.pin_pulled = Some(numeric != 0.0),
 					WeaponInputField::ThrowTime => tick_input.thrown = numeric != 0.0,
 					WeaponInputField::InReload => tick_input.in_reload = Some(numeric != 0.0),
-					WeaponInputField::Clip1 => tick_input.clip_changed = true,
+					WeaponInputField::Clip1 => tick_input.clip = Some(numeric as u32),
 					WeaponInputField::FireSequenceChange => tick_input.attack_suppressed = false,
 					WeaponInputField::StartedArming => tick_input.arming = Some(numeric != 0.0),
 				}

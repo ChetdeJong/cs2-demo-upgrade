@@ -880,38 +880,52 @@ impl<'a> EvalEnv<'a> {
 			}
 			NodeDef::Selector { options, .. }
 			| NodeDef::ClipSelector { options, .. }
-			| NodeDef::ParameterizedClipSelector { options, .. } => {
-				let latched = rt.graphs[graph_idx]
-					.as_ref()
-					.and_then(|g| {
-						let slot = *g.slots.get(usize::from(node_idx))?;
-						if slot == u32::MAX {
-							return None;
-						}
-						match g.nodes.get(slot as usize)? {
-							NodeRuntime::LatchedIndex(li) => Some(li.selected),
-							_ => None,
-						}
-					})
-					.filter(|&i| i < options.len())
-					.unwrap_or(0);
-				options
-					.get(latched)
-					.map_or(0.0, |&opt| self.peek_duration(rt, graph_idx, opt, depth + 1))
-			}
+			| NodeDef::ParameterizedClipSelector { options, .. } => options
+				.get(latched_option(rt, graph_idx, node_idx, options.len()))
+				.map_or(0.0, |&opt| self.peek_duration(rt, graph_idx, opt, depth + 1)),
 			_ => 0.0,
 		}
 	}
 
+	fn peek_clip(&self, rt: &EvalRt<'_>, graph_idx: usize, node_idx: u16, depth: u8) -> Option<&'a ClipDef> {
+		if depth >= MAX_EVAL_DEPTH {
+			return None;
+		}
+		match &self.bundle.graphs[graph_idx].nodes[usize::from(node_idx)] {
+			NodeDef::Clip { clip: Some(c), .. } => Some(&self.bundle.clips[usize::from(*c)]),
+			NodeDef::DurationScale { child, .. } => self.peek_clip(rt, graph_idx, *child, depth + 1),
+			NodeDef::Blend1D { sources, .. } | NodeDef::Blend2D { sources, .. } => {
+				self.peek_clip(rt, graph_idx, *sources.first()?, depth + 1)
+			}
+			NodeDef::Selector { options, .. }
+			| NodeDef::ClipSelector { options, .. }
+			| NodeDef::ParameterizedClipSelector { options, .. } => {
+				let opt = *options.get(latched_option(rt, graph_idx, node_idx, options.len()))?;
+				self.peek_clip(rt, graph_idx, opt, depth + 1)
+			}
+			_ => None,
+		}
+	}
+
+	#[expect(clippy::too_many_arguments)]
 	fn advance_blend_clock(
 		&self,
 		rt: &mut EvalRt<'_>,
 		graph_idx: usize,
 		node_idx: u16,
+		sync_src: u16,
 		blended_dur: f32,
 		allow_looping: bool,
 		mods: EvalMods,
+		depth: u8,
 	) -> f32 {
+		let sync_events = match mods.start_offset {
+			StartOffset::None | StartOffset::Normalized(_) => &[][..],
+			_ => self
+				.peek_clip(rt, graph_idx, sync_src, depth + 1)
+				.map_or(&[][..], |c| &c.sync_events),
+		};
+		let start_norm = resolve_start_norm(sync_events, mods.start_offset);
 		let g = rt.ensure_graph(self.bundle, graph_idx, self.epoch);
 		let NodeRuntime::Blend(br) = g.node_mut(node_idx, || NodeRuntime::Blend(BlendRuntime::default())) else {
 			unreachable!();
@@ -925,11 +939,7 @@ impl<'a> EvalEnv<'a> {
 			return br.time_norm;
 		}
 		if is_fresh(br.last_eval_epoch, self.epoch) {
-			br.time_norm = match mods.start_offset {
-				StartOffset::Normalized(t) | StartOffset::MatchTimeOrSyncId { time_norm: t, .. } => t.clamp(0.0, 1.0),
-				StartOffset::MatchSyncIndex { progress, .. } => progress.clamp(0.0, 1.0),
-				StartOffset::None => 0.0,
-			};
+			br.time_norm = start_norm;
 		}
 		if blended_dur > 1e-6 {
 			let raw = br.time_norm + (self.dt * mods.time_scale) / blended_dur;
@@ -992,7 +1002,7 @@ impl<'a> EvalEnv<'a> {
 
 		if w_u8 == 0 || src0 == src1 {
 			let d0 = self.peek_duration(rt, graph_idx, src0, depth + 1);
-			let pos = self.advance_blend_clock(rt, graph_idx, node_idx, d0, *allow_looping, mods);
+			let pos = self.advance_blend_clock(rt, graph_idx, node_idx, src0, d0, *allow_looping, mods, depth);
 			let child_mods = EvalMods {
 				time_scale: 1.0,
 				exiting: mods.exiting,
@@ -1005,7 +1015,7 @@ impl<'a> EvalEnv<'a> {
 		}
 		if w_u8 == 255 {
 			let d1 = self.peek_duration(rt, graph_idx, src1, depth + 1);
-			let pos = self.advance_blend_clock(rt, graph_idx, node_idx, d1, *allow_looping, mods);
+			let pos = self.advance_blend_clock(rt, graph_idx, node_idx, src1, d1, *allow_looping, mods, depth);
 			let child_mods = EvalMods {
 				time_scale: 1.0,
 				exiting: mods.exiting,
@@ -1024,7 +1034,17 @@ impl<'a> EvalEnv<'a> {
 		} else {
 			d0.max(d1)
 		};
-		let pos = self.advance_blend_clock(rt, graph_idx, node_idx, blended_dur, *allow_looping, mods);
+		let dominant_src = if w < 0.5 { src0 } else { src1 };
+		let pos = self.advance_blend_clock(
+			rt,
+			graph_idx,
+			node_idx,
+			dominant_src,
+			blended_dur,
+			*allow_looping,
+			mods,
+			depth,
+		);
 		let child_mods = EvalMods {
 			time_scale: 1.0,
 			exiting: mods.exiting,
@@ -1123,7 +1143,20 @@ impl<'a> EvalEnv<'a> {
 		} else {
 			max_dur
 		};
-		let pos = self.advance_blend_clock(rt, graph_idx, node_idx, blended_dur, *allow_looping, mods);
+		let dominant_src = kept
+			.iter()
+			.max_by(|a, b| a.1.total_cmp(&b.1))
+			.map_or(sources[0], |&(src_idx, _)| sources[usize::from(src_idx)]);
+		let pos = self.advance_blend_clock(
+			rt,
+			graph_idx,
+			node_idx,
+			dominant_src,
+			blended_dur,
+			*allow_looping,
+			mods,
+			depth,
+		);
 		let child_mods = EvalMods {
 			time_scale: 1.0,
 			exiting: mods.exiting,
@@ -1640,10 +1673,34 @@ fn find_sync_snapshot(sync_events: &[SyncEventDef], time_norm: f32) -> Option<Sy
 	})
 }
 
+fn latched_option(rt: &EvalRt<'_>, graph_idx: usize, node_idx: u16, option_count: usize) -> usize {
+	rt.graphs[graph_idx]
+		.as_ref()
+		.and_then(|g| {
+			let slot = *g.slots.get(usize::from(node_idx))?;
+			if slot == u32::MAX {
+				return None;
+			}
+			match g.nodes.get(slot as usize)? {
+				NodeRuntime::LatchedIndex(li) => Some(li.selected),
+				_ => None,
+			}
+		})
+		.filter(|&i| i < option_count)
+		.unwrap_or(0)
+}
+
 fn resolve_start_time_sec(clip: &ClipDef, offset: StartOffset, reverse: bool) -> f32 {
 	let dur = clip.duration.max(0.0);
-	let norm = match offset {
-		StartOffset::None => return if reverse { dur } else { 0.0 },
+	if matches!(offset, StartOffset::None) {
+		return if reverse { dur } else { 0.0 };
+	}
+	resolve_start_norm(&clip.sync_events, offset) * dur
+}
+
+fn resolve_start_norm(sync_events: &[SyncEventDef], offset: StartOffset) -> f32 {
+	match offset {
+		StartOffset::None => 0.0,
 		StartOffset::Normalized(t) => t.clamp(0.0, 1.0),
 		StartOffset::MatchSyncIndex {
 			sync_idx,
@@ -1651,9 +1708,9 @@ fn resolve_start_time_sec(clip: &ClipDef, offset: StartOffset, reverse: bool) ->
 			target_sync_id,
 		} => {
 			let ev = target_sync_id
-				.and_then(|id| clip.sync_events.iter().find(|e| e.id == id))
-				.or_else(|| clip.sync_events.get(sync_idx))
-				.or_else(|| clip.sync_events.first());
+				.and_then(|id| sync_events.iter().find(|e| e.id == id))
+				.or_else(|| sync_events.get(sync_idx))
+				.or_else(|| sync_events.first());
 			ev.map_or(0.0, |e| {
 				libm::fmodf(e.start + progress.clamp(0.0, 1.0) * e.duration, 1.0)
 			})
@@ -1663,14 +1720,13 @@ fn resolve_start_time_sec(clip: &ClipDef, offset: StartOffset, reverse: bool) ->
 			progress,
 			sync_id,
 		} => {
-			if let Some(ev) = clip.sync_events.iter().find(|e| e.id == sync_id) {
+			if let Some(ev) = sync_events.iter().find(|e| e.id == sync_id) {
 				libm::fmodf(ev.start + progress.clamp(0.0, 1.0) * ev.duration, 1.0)
 			} else {
 				time_norm.clamp(0.0, 1.0)
 			}
 		}
-	};
-	norm * dur
+	}
 }
 
 fn select_parameterized_option(
