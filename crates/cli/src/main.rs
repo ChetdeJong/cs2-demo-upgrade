@@ -60,7 +60,7 @@ struct Cli {
 	#[arg(long)]
 	verify: bool,
 
-	/// Worker threads to use (default: auto, up to 10; pass 1 for single-threaded)
+	/// Worker threads to use (default: auto, up to 16; pass 1 for single-threaded)
 	#[arg(short = 'j', long, value_name = "N")]
 	threads: Option<std::num::NonZeroUsize>,
 
@@ -78,7 +78,7 @@ fn resolve_threads(requested: Option<std::num::NonZeroUsize>) -> usize {
 			std::thread::available_parallelism()
 				.map(std::num::NonZeroUsize::get)
 				.unwrap_or(1)
-				.min(10)
+				.min(16)
 		},
 		std::num::NonZeroUsize::get,
 	)
@@ -451,11 +451,11 @@ fn print_batch_found(inputs: &[PathBuf], jobs: &[BatchJob], recursive: bool) {
 	}
 }
 
-fn run_batch_json(jobs: &[BatchJob], verify: Verify, threads: usize, batch_workers: usize) -> ExitCode {
+fn run_batch_json(jobs: &[BatchJob], verify: Verify, per_demo_threads: usize, batch_workers: usize) -> ExitCode {
 	if batch_workers == 1 {
 		let mut failed = false;
 		for job in jobs {
-			if convert_one_json(&job.input, &job.output, verify, threads).is_err() {
+			if convert_one_json(&job.input, &job.output, verify, per_demo_threads).is_err() {
 				failed = true;
 			}
 		}
@@ -464,7 +464,6 @@ fn run_batch_json(jobs: &[BatchJob], verify: Verify, threads: usize, batch_worke
 
 	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-	let per_demo_threads = (threads / batch_workers).max(1);
 	let next_idx = AtomicUsize::new(0);
 	let failed = AtomicBool::new(false);
 
@@ -494,7 +493,7 @@ fn run_batch_json(jobs: &[BatchJob], verify: Verify, threads: usize, batch_worke
 fn run_batch_text(
 	jobs: &[BatchJob],
 	verify: Verify,
-	threads: usize,
+	per_demo_threads: usize,
 	batch_workers: usize,
 	verbose: bool,
 ) -> (usize, usize) {
@@ -507,7 +506,7 @@ fn run_batch_text(
 		let mut failed = 0usize;
 		for (i, job) in jobs.iter().enumerate() {
 			println!("[{}/{}] {}", i + 1, to_run, job.input.display());
-			match convert_one_text(&job.input, &job.output, verify, threads, verbose, true) {
+			match convert_one_text(&job.input, &job.output, verify, per_demo_threads, verbose, true) {
 				Ok(summary) => {
 					print!("{summary}");
 					succeeded += 1;
@@ -524,7 +523,6 @@ fn run_batch_text(
 	use std::sync::Mutex;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
-	let per_demo_threads = (threads / batch_workers).max(1);
 	let next_idx = AtomicUsize::new(0);
 	let done_count = AtomicUsize::new(0);
 	let out_lock = Mutex::new(());
@@ -608,19 +606,24 @@ fn run_batch(inputs: &[PathBuf], cli: &Cli) -> Result<ExitCode> {
 
 	let verify = if cli.verify { Verify::On } else { Verify::Off };
 	let threads = resolve_threads(cli.threads);
-	// Cap concurrent demos at 4 to keep mmap + heap RSS bounded while dividing the thread budget.
-	let batch_workers = if jobs.len() > 1 && threads > 1 {
-		threads.min(jobs.len()).min(4)
+	if threads > 1 {
+		jobs.sort_by_cached_key(|job| std::cmp::Reverse(std::fs::metadata(&job.input).map_or(u64::MAX, |m| m.len())));
+	}
+	let largest = std::fs::metadata(&jobs[0].input).map_or(u64::MAX, |m| m.len());
+
+	let (batch_workers, per_demo_threads) = if jobs.len() >= 8 && largest <= 32 * 1024 * 1024 {
+		(threads.min(jobs.len()).min(16), 1)
 	} else {
-		1
+		let files = (threads / 4).clamp(1, jobs.len().clamp(1, 4));
+		(files, (threads / files).max(1))
 	};
 
 	if cli.json {
-		return Ok(run_batch_json(&jobs, verify, threads, batch_workers));
+		return Ok(run_batch_json(&jobs, verify, per_demo_threads, batch_workers));
 	}
 
 	let batch_start = Instant::now();
-	let (succeeded, failed) = run_batch_text(&jobs, verify, threads, batch_workers, cli.verbose);
+	let (succeeded, failed) = run_batch_text(&jobs, verify, per_demo_threads, batch_workers, cli.verbose);
 	println!(
 		"Batch done in {:.2}s: {succeeded} converted, {skipped} skipped, {failed} failed",
 		batch_start.elapsed().as_secs_f64()
