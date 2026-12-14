@@ -1,4 +1,4 @@
-use crate::codec::{Command, EntityClasses, Entry, FieldValue, Path, QfEncoder, QuantizedFloat, Schema};
+use crate::codec::{self, Command, EntityClasses, Entry, FieldValue, Path, QfEncoder, QuantizedFloat, Schema};
 use crate::convert::field_ops::{self, FieldEditor};
 use crate::convert::schema_map::{NamedSchema, PAWN_CLASS_NAME};
 use anyhow::{Context, Result};
@@ -8,7 +8,7 @@ const CELL_SIZE_UNITS: f32 = 512.0;
 const TICK_RATE_HZ: f32 = 64.0;
 const MAX_STEP_PER_TICK_UNITS: f32 = 64.0;
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct TrackedPawnMotion {
 	cell: [f32; 3],
 	offset: [f32; 3],
@@ -32,6 +32,7 @@ pub(super) struct PawnVelocityTracker<'a> {
 	velocity_paths: [Path; 3],
 	velocity_encoder: QfEncoder,
 	pawns: BTreeMap<i32, TrackedPawnMotion>,
+	baseline: TrackedPawnMotion,
 }
 
 impl<'a> PawnVelocityTracker<'a> {
@@ -79,7 +80,25 @@ impl<'a> PawnVelocityTracker<'a> {
 			],
 			velocity_encoder,
 			pawns: BTreeMap::new(),
+			baseline: TrackedPawnMotion::default(),
 		})
+	}
+
+	pub(super) fn record_baseline(&mut self, source_class: u32, data: &[u8]) -> Result<()> {
+		if source_class != self.source_pawn_class {
+			return Ok(());
+		}
+		let (fields, _) = codec::decode_fields(self.source_schema, source_class, data)?;
+		self.baseline = TrackedPawnMotion::default();
+		Self::apply_origin_fields(
+			self.source_schema,
+			self.source_pawn_class,
+			&self.cell_paths,
+			&self.offset_paths,
+			&mut self.baseline,
+			&fields,
+		)?;
+		Ok(())
 	}
 
 	fn apply_origin_fields(
@@ -117,7 +136,7 @@ impl<'a> PawnVelocityTracker<'a> {
 		for entry in entries {
 			match &entry.command {
 				Command::Create { class_id, fields, .. } if *class_id == self.source_pawn_class => {
-					let mut motion = TrackedPawnMotion::default();
+					let mut motion = self.baseline;
 					Self::apply_origin_fields(
 						self.source_schema,
 						self.source_pawn_class,

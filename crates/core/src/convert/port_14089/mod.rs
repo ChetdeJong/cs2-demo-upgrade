@@ -227,6 +227,7 @@ impl<'a> Port14089<'a> {
 		};
 
 		if record_pawn_baseline && suffix.is_none() {
+			self.pawn_velocity.record_baseline(source_class, data)?;
 			let target_class: u32 = std::str::from_utf8(&new_key)?.parse()?;
 			let (decoded, _) = codec::decode_fields(&self.target.schema, target_class, &new_data)?;
 			self.pawn_appearance.record_baseline(target_class, &decoded)?;
