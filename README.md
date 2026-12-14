@@ -8,10 +8,9 @@ Download [latest release.](https://github.com/ChetdeJong/cs2-demo-upgrade/releas
 
 The web version is available at https://cs2-demo-upgrade.chetdejong.com/ <br>However it is limited to one demo at the time and slower due being single threaded because of browser limits. The .exe is noticeably faster.
 
-## Known issues (cannot be fixed)
+## Known issues
 
-- Demos with maps that were removed from current CS2 build will fail to load. There are no workshop ids for these maps (in demos) to download from. Unlike with CSGO Valve doesn't maintain older versions in workshop for CS2. Only workaround is to download older CS2 build and manually add the map to `game/csgo/maps`.
-- Demos with newer map version (e.g. anubis) will play on currently installed one, same issue as above.
+- Demos that were recorded on maps that were later removed e.g. cs_agency will use their workshop version after converting. In most cases it should be fine unless map gets major update some time in future. The reason for this is that maps in Valve's compatibility list (`maps/workshop_compatibility_versions.txt` in `pak01_dir.vpk`) expect their assets to be available, so some of them they cannot be used because demo will fail to load due missing assets. That's why only active maps are currently mapped to that list e.g. de_anubis.
 
 # Technical overview
 

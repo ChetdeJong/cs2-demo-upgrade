@@ -13,6 +13,7 @@ const TARGET_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155
 const REMAP_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_remap.bin"));
 const MESH_GROUPS_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_mesh_groups.bin"));
 const WEAPON_SKELETONS_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_weapon_skeletons.bin"));
+const WORKSHOP_MAPS_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_workshop_maps.bin"));
 const AG2_14155_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/14155_ag2.bin"));
 
 pub(crate) struct Reference14089 {
@@ -55,6 +56,19 @@ pub(crate) struct Remap14155 {
 	pub(crate) id_map: BTreeMap<u64, u64>,
 	pub(crate) path_map: BTreeMap<u64, String>,
 	pub(crate) known_ids: HashSet<u64>,
+}
+
+pub(crate) struct WorkshopCompatibilityMaps(BTreeMap<String, Vec<(u32, u64)>>);
+
+impl WorkshopCompatibilityMaps {
+	pub(crate) fn lookup(&self, map_name: &str, patch_version: i32) -> Option<u64> {
+		let patch = u32::try_from(patch_version).ok()?;
+		let entries = self.0.get(&map_name.to_ascii_lowercase())?;
+		entries
+			.iter()
+			.find(|&&(max_patch, _)| patch <= max_patch)
+			.map(|&(_, workshop_id)| workshop_id)
+	}
 }
 
 struct Cursor<'a> {
@@ -266,6 +280,26 @@ pub(crate) fn mesh_groups_14155() -> Result<Vec<(String, Vec<String>)>> {
 
 pub(crate) fn weapon_skeletons_14155() -> Result<Vec<(String, Vec<String>)>> {
 	load_string_list_map(WEAPON_SKELETONS_14155_BLOB, "14155_weapon_skeletons")
+}
+
+pub(crate) fn workshop_maps_14155() -> Result<WorkshopCompatibilityMaps> {
+	let raw = decompress(WORKSHOP_MAPS_14155_BLOB, "14155_workshop_maps")?;
+	let mut cur = Cursor::new(&raw);
+	let map_count = cur.read_u32()? as usize;
+	let mut maps = BTreeMap::new();
+	for _ in 0..map_count {
+		let map_name = cur.read_str()?;
+		let entry_count = cur.read_u32()? as usize;
+		let mut entries = Vec::with_capacity(entry_count);
+		for _ in 0..entry_count {
+			let max_patch = cur.read_u32()?;
+			let workshop_id = cur.read_u64()?;
+			entries.push((max_patch, workshop_id));
+		}
+		maps.insert(map_name, entries);
+	}
+	cur.finish()?;
+	Ok(WorkshopCompatibilityMaps(maps))
 }
 
 pub(crate) fn ag2_bundle_14155() -> Result<ag2::Ag2Bundle> {

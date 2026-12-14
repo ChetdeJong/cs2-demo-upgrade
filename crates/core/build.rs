@@ -21,6 +21,7 @@ const GRAPHS_14155: &str = "14155_graphs";
 const CLIPS_14155: &str = "14155_clips";
 const BONE_MASKS_14155: &str = "14155_bone_masks";
 const WEAPON_SKELETONS_14155: &str = "14155_weapon_skeletons";
+const WORKSHOP_MAPS_14155: &str = "14155_workshop_maps";
 const AG2_14155: &str = "14155_ag2";
 
 #[derive(Deserialize)]
@@ -362,6 +363,44 @@ fn pack_14155_remap(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
 	write_snappy(out_dir, name, &buf)
 }
 
+fn pack_workshop_maps(data_dir: &Path, out_dir: &Path, name: &str) -> Result<()> {
+	let map: BTreeMap<String, Vec<(u32, u64)>> = read_json(data_dir, name)?;
+	ensure!(!map.is_empty(), "{name}.json is empty");
+
+	let mut buf = Vec::new();
+	write_u32(
+		&mut buf,
+		u32::try_from(map.len()).expect("workshop map count exceeds u32"),
+	);
+	for (map_name, versions) in &map {
+		ensure!(!map_name.is_empty(), "{name}.json contains empty map name");
+		let mut sorted = versions.clone();
+		for &(max_patch, workshop_id) in &sorted {
+			ensure!(
+				max_patch > 0 && workshop_id > 0,
+				"{name}.json {map_name} has zero patch or workshop ID"
+			);
+		}
+		sorted.sort_unstable_by_key(|&(patch, _)| patch);
+		ensure!(
+			sorted.windows(2).all(|w| w[0].0 != w[1].0),
+			"{name}.json {map_name} has duplicate patch versions"
+		);
+
+		write_str(&mut buf, &map_name.to_ascii_lowercase());
+		write_u32(
+			&mut buf,
+			u32::try_from(sorted.len()).expect("version count exceeds u32"),
+		);
+		for (max_patch, workshop_id) in sorted {
+			write_u32(&mut buf, max_patch);
+			write_u64(&mut buf, workshop_id);
+		}
+	}
+
+	write_snappy(out_dir, name, &buf)
+}
+
 fn main() -> Result<()> {
 	println!("cargo:rerun-if-changed=build.rs");
 	println!("cargo:rerun-if-changed=build_ag2.rs");
@@ -385,6 +424,7 @@ fn main() -> Result<()> {
 	pack_14155_remap(&data_dir, &out_dir, REMAP_14155)?;
 	pack_string_list_map(&data_dir, &out_dir, MESH_GROUPS_14155)?;
 	pack_string_list_map(&data_dir, &out_dir, WEAPON_SKELETONS_14155)?;
+	pack_workshop_maps(&data_dir, &out_dir, WORKSHOP_MAPS_14155)?;
 	build_ag2::pack_14155_ag2(&data_dir, &out_dir, &worldmodel_resources)?;
 
 	Ok(())

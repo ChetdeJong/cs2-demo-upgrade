@@ -1,7 +1,7 @@
 use super::effects::{self, EffectEmitter, GameEventTracker, PlayerHurtEvent};
 use super::tracker::Ag2Tracker;
 use super::{SCHEMA_RULES, TARGET_PATCH};
-use crate::assets::{self, Remap14155};
+use crate::assets::{self, Remap14155, WorkshopCompatibilityMaps};
 use crate::codec::{self, Bits, Command, DecodeScratch, EntityClasses, Entry, FieldValue, Path, Schema, Value};
 use crate::convert::Verify;
 use crate::convert::bench::{StageTimings, Timer};
@@ -61,6 +61,7 @@ pub(crate) struct TargetBundle {
 	pub(super) pawn_static_ag2: Vec<FieldValue>,
 	baseline_defaults: HashMap<u32, Vec<FieldValue>>,
 	pub(super) remap: Remap14155,
+	workshop_maps: WorkshopCompatibilityMaps,
 	pub(super) ag2: crate::assets::ag2::Ag2Bundle,
 	pub(super) ag2_syms: super::ag2_symbols::Ag2Symbols,
 }
@@ -139,6 +140,7 @@ impl TargetBundle {
 			baseline_defaults.insert(class_id, fields);
 		}
 		let remap = assets::remap_14155()?;
+		let workshop_maps = assets::workshop_maps_14155()?;
 		Ok(Self {
 			build_num: target.build_num,
 			max_classes: target.max_classes,
@@ -151,6 +153,7 @@ impl TargetBundle {
 			pawn_static_ag2: target.pawn_static_ag2,
 			baseline_defaults,
 			remap,
+			workshop_maps,
 			ag2,
 			ag2_syms,
 		})
@@ -206,6 +209,27 @@ fn find_last_sign_on_create(src: &Demo<'_>) -> Result<Option<(usize, usize)>> {
 	Ok(last)
 }
 
+fn resolve_workshop_addon(
+	src: &Demo<'_>,
+	source_patch: i32,
+	workshop_maps: &WorkshopCompatibilityMaps,
+) -> Result<Option<String>> {
+	let Some(header) = src.first(cmd::FILE_HEADER) else {
+		return Ok(None);
+	};
+	let payload = header.data()?;
+	let existing = pb::get_str(&payload, field::FILE_HEADER_ADDONS)?.unwrap_or_default();
+	let has_workshop_ids = !existing.is_empty()
+		&& existing
+			.split(',')
+			.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+	if has_workshop_ids {
+		return Ok(None);
+	}
+	let map_name = pb::get_str(&payload, field::FILE_HEADER_MAP_NAME)?.unwrap_or_default();
+	Ok(workshop_maps.lookup(map_name, source_patch).map(|id| id.to_string()))
+}
+
 pub(crate) struct Port14155<'a> {
 	pub(super) target: &'static TargetBundle,
 	pub(super) source_schema: &'a Schema,
@@ -223,6 +247,7 @@ pub(crate) struct Port14155<'a> {
 	weapon_attach_paths: Vec<Option<Option<(Path, Path)>>>,
 	pub(super) last_sign_on_create: Option<(usize, usize)>,
 	server_start_tick_backfill: Option<i32>,
+	workshop_addon: Option<String>,
 	verify: Verify,
 	pub(super) source_classes: EntityClasses,
 	pub(super) output_classes: EntityClasses,
@@ -254,10 +279,12 @@ impl<'a> Port14155<'a> {
 		let mesh_groups = resource::load_body_group_map(&assets::mesh_groups_14155()?)?;
 		let pawn_appearance = PawnAppearanceTracker::new(&target.schema, &target.named, mesh_groups);
 		let pawn_paths = PawnPaths::resolve(&target.schema, &target.named)?;
-		let ag2_tracker = Ag2Tracker::new(&target.schema, &target.named, crate::demo::patch_version(src)?)?;
+		let source_patch = crate::demo::patch_version(src)?;
+		let ag2_tracker = Ag2Tracker::new(&target.schema, &target.named, source_patch)?;
 		let has_dropped_classes = (0..source_schema.classes.len() as u32).any(|c| mapper.map_class_opt(c).is_none());
 		let last_sign_on_create = find_last_sign_on_create(src)?;
 		let server_start_tick_backfill = find_server_start_tick(src)?;
+		let workshop_addon = resolve_workshop_addon(src, source_patch, &target.workshop_maps)?;
 
 		Ok(Self {
 			target,
@@ -275,6 +302,7 @@ impl<'a> Port14155<'a> {
 			weapon_attach_paths: vec![None; target.schema.classes.len()],
 			last_sign_on_create,
 			server_start_tick_backfill,
+			workshop_addon,
 			verify,
 			source_classes: EntityClasses::default(),
 			output_classes: EntityClasses::default(),
@@ -314,12 +342,19 @@ impl<'a> Port14155<'a> {
 	}
 
 	fn patch_file_header(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-		let patched = patch_file_header(
+		let mut patched = patch_file_header(
 			data,
 			TARGET_PATCH,
 			self.target.build_num,
 			self.server_start_tick_backfill,
 		)?;
+		if let Some(addon) = &self.workshop_addon {
+			let (updated, replaced) = pb::set_bytes(&patched, field::FILE_HEADER_ADDONS, addon.as_bytes())?;
+			patched = updated;
+			if replaced == 0 {
+				pb::write_bytes_field(&mut patched, field::FILE_HEADER_ADDONS, addon.as_bytes());
+			}
+		}
 		self.headers_patched += 1;
 		Ok(patched)
 	}

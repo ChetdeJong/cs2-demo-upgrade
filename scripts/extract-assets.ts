@@ -21,6 +21,19 @@ const RERL_NAME_RE = /m_pResourceName\s*=\s*"([^"]+)"/g;
 const MANIFEST_REF_EXT_RE = /\.(vmdl|vnmskel|vpcf)$/;
 const textEncoder = new TextEncoder();
 
+// Fallback for some maps to their workshop versions, because Valve's compatibility versions are missing assets
+const COMMUNITY_WORKSHOP_OVERRIDES: Record<string, number> = {
+	cs_agency: 3339983232,
+	de_brewery: 3070290240,
+	de_dogtown: 3414036782,
+	de_golden: 3286163323,
+	de_grail: 3246527710,
+	de_jura: 3261289969,
+	de_palacio: 3249860053,
+	de_poseidon: 3522144043,
+	de_rooftop: 3536622725,
+};
+
 interface VersionInfo {
 	patchVersion: string;
 	patchNumber: number;
@@ -62,6 +75,7 @@ interface VpkReader {
 	readData(filter: string, ext?: string): AsyncGenerator<{ path: string; data: KV3Object }>;
 	collect<T>(filter: string, ext: string, pick: (data: KV3Object) => T | null): Promise<Record<string, T>>;
 	rerlRefs(filter: string, ext?: string): Promise<Set<string>>;
+	readText(filePath: string): Promise<string>;
 }
 
 // MurmurHash64B (Bun.hash.murmur64v2 is 64A and does not match CS2).
@@ -355,7 +369,17 @@ function openVpk(cliPath: string, vpkPath: string): VpkReader {
 		return new Set([...text.matchAll(RERL_NAME_RE)].map((m) => m[1]!.toLowerCase()));
 	}
 
-	return { list, readData, collect, rerlRefs };
+	async function readText(filePath: string): Promise<string> {
+		const stdout = await $`${cliPath} -i ${vpkPath} -f ${filePath} -o -`.quiet().text();
+		const marker = `--- ${filePath}`;
+		const start = stdout.indexOf(marker);
+		if (start === -1) {
+			throw new Error(`Expected ${filePath} in ${vpkPath}`);
+		}
+		return stdout.slice(start + marker.length).trimStart();
+	}
+
+	return { list, readData, collect, rerlRefs, readText };
 }
 
 function extractMeshGroups(vpk: VpkReader, folder: string): Promise<Record<string, string[]>> {
@@ -374,6 +398,22 @@ async function extractBoneMasks(vpk: VpkReader): Promise<string[]> {
 			.filter((id): id is string => typeof id === 'string');
 	}
 	return [];
+}
+
+async function extractWorkshopMaps(vpk: VpkReader): Promise<Record<string, [number, number][]>> {
+	const raw = JSON.parse(await vpk.readText('maps/workshop_compatibility_versions.txt')) as Record<
+		string,
+		Record<string, number>
+	>;
+	const out: Record<string, [number, number][]> = {};
+	for (const [mapName, versions] of Object.entries(raw)) {
+		const key = mapName.toLowerCase();
+		const override = COMMUNITY_WORKSHOP_OVERRIDES[key];
+		out[key] = Object.entries(versions)
+			.map(([patchStr, id]): [number, number] => [parsePatchNumber(patchStr), override ?? id])
+			.sort((a, b) => a[0] - b[0]);
+	}
+	return sortRecord(out);
 }
 
 async function saveJson(outDir: string, filename: string, data: unknown, pretty = true): Promise<void> {
@@ -442,7 +482,7 @@ async function extractAg2Assets(
 		}
 	}
 
-	console.log(`[${tag} 1/6] Building model remap...`);
+	console.log(`[${tag} 1/7] Building model remap...`);
 	const ag2ModelFiles = await vpk.list(MOVED_PREFIXES.flat().join(','));
 	const remap = buildRemap(ag2ModelFiles, reachableOldFiles);
 	await saveJson(outDir, `${tag}_remap.json`, remap);
@@ -450,22 +490,22 @@ async function extractAg2Assets(
 		`            ${remap.paths.length} mappings, ${remap.knownIds.length} known old-prefix IDs -> ${tag}_remap.json`,
 	);
 
-	console.log(`[${tag} 2/6] Extracting AG2 worldmodel graphs...`);
+	console.log(`[${tag} 2/7] Extracting AG2 worldmodel graphs...`);
 	const graphs = await vpk.collect('animation/graphs/worldmodel/', 'vnmgraph_c', (data) => data);
 	await saveJson(outDir, `${tag}_graphs.json`, graphs, false);
 	console.log(`            ${Object.keys(graphs).length} graphs -> ${tag}_graphs.json`);
 
-	console.log(`[${tag} 3/6] Extracting and stripping AG2 world clips...`);
+	console.log(`[${tag} 3/7] Extracting and stripping AG2 world clips...`);
 	const clips = await vpk.collect('animation/anims/world/', 'vnmclip_c', stripClip);
 	await saveJson(outDir, `${tag}_clips.json`, clips, false);
 	console.log(`            ${Object.keys(clips).length} clips -> ${tag}_clips.json`);
 
-	console.log(`[${tag} 4/6] Extracting agent model mesh groups...`);
+	console.log(`[${tag} 4/7] Extracting agent model mesh groups...`);
 	const agentMeshGroups = await extractMeshGroups(vpk, 'agents/models/');
 	await saveJson(outDir, `${tag}_mesh_groups.json`, agentMeshGroups);
 	console.log(`            ${Object.keys(agentMeshGroups).length} models -> ${tag}_mesh_groups.json`);
 
-	console.log(`[${tag} 5/6] Extracting weapon skeletons...`);
+	console.log(`[${tag} 5/7] Extracting weapon skeletons...`);
 	const weaponSkeletons = await vpk.collect('animation/skeletons/weapons/', 'vnmskel_c', (data) => {
 		const bones = findStringArray(data, 'm_boneIDs');
 		return bones?.length ? bones : null;
@@ -473,10 +513,18 @@ async function extractAg2Assets(
 	await saveJson(outDir, `${tag}_weapon_skeletons.json`, weaponSkeletons);
 	console.log(`            ${Object.keys(weaponSkeletons).length} skeletons -> ${tag}_weapon_skeletons.json`);
 
-	console.log(`[${tag} 6/6] Extracting worldmodel skeleton bone masks...`);
+	console.log(`[${tag} 6/7] Extracting worldmodel skeleton bone masks...`);
 	const boneMasks = await extractBoneMasks(vpk);
 	await saveJson(outDir, `${tag}_bone_masks.json`, boneMasks);
 	console.log(`            ${boneMasks.length} bone masks -> ${tag}_bone_masks.json`);
+
+	console.log(`[${tag} 7/7] Extracting workshop compatibility maps...`);
+	const workshopMaps = await extractWorkshopMaps(vpk);
+	const versionCount = Object.values(workshopMaps).reduce((sum, v) => sum + v.length, 0);
+	await saveJson(outDir, `${tag}_workshop_maps.json`, workshopMaps);
+	console.log(
+		`            ${Object.keys(workshopMaps).length} maps (${versionCount} versions) -> ${tag}_workshop_maps.json`,
+	);
 }
 
 async function main(): Promise<void> {
