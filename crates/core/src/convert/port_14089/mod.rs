@@ -35,6 +35,16 @@ const TARGET_PATCH: u32 = 14089;
 // Still declared in 14089's schema, but instantiating one crashes clients missing the old C4 panorama layout.
 const REMOVED_CLASSES: &[&str] = &["CInfoOffscreenPanoramaTexture"];
 
+// Pre-14089 doors used base class `CBasePropDoor` before 14089 replaced it with `CPropDoorRotating`.
+const CLASS_RENAMES: &[(&str, &str)] = &[("CBasePropDoor", "CPropDoorRotating")];
+
+// Pre-14089 `CBodyComponentBaseAnimGraph` nested `m_hSequence` under `m_baseLayer` (e.g. door `ref` sequence).
+const SERIALIZER_RENAMES: &[(&str, &str, &str)] = &[(
+	"CBodyComponentBaseAnimGraph",
+	"m_animationController.m_baseLayer/m_hSequence",
+	"m_animationController/m_hSequence",
+)];
+
 // Pre-1.39.9.0 env probe/cubemap classes lacked the `m_Entity_` prefix on their networked fields
 // (derived by diffing pre-1.39.9.0 and 14089 DEM_SendTables schemas).
 const PREFIX_RENAMES: &[(&str, &str, &str)] = &[
@@ -146,6 +156,8 @@ impl<'a> Port14089<'a> {
 			&target.named,
 			target.weapon_model_map.clone(),
 			SchemaRules {
+				class_renames: CLASS_RENAMES,
+				renames: SERIALIZER_RENAMES,
 				prefix_renames: PREFIX_RENAMES,
 				top_level_copies: FIELD_RENAMES,
 				..Default::default()

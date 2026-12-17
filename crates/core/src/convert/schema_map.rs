@@ -319,6 +319,8 @@ pub const PAWN_CLASS_NAME: &str = "CCSPlayerPawn";
 
 #[derive(Clone, Copy, Default)]
 pub struct SchemaRules {
+	/// Class-level renames: `(old_class, new_class)`, applied when `old_class` is absent in target.
+	pub class_renames: &'static [(&'static str, &'static str)],
 	/// Serializer-scoped renames: `(serializer_base, old_key, new_key)`, applied when `old_key` is absent in target.
 	pub renames: &'static [(&'static str, &'static str, &'static str)],
 	/// Serializer-scoped prefix renames: `(serializer_base, old_prefix, new_prefix)`, applied when `old_key` is absent in target.
@@ -365,8 +367,13 @@ impl<'a> SchemaMapper<'a> {
 		let mut class_id_table = vec![None; max_class + 1];
 		for (&old_id, name) in &source_named.classes_by_id {
 			if let Ok(slot) = usize::try_from(old_id)
-				&& let Some(&(new_id, _)) = target_named.class_by_name.get(name)
-			{
+				&& let Some(&(new_id, _)) = target_named.class_by_name.get(name).or_else(|| {
+					rules
+						.class_renames
+						.iter()
+						.find(|&&(old, new)| old == name && !source_named.class_by_name.contains_key(new))
+						.and_then(|&(_, new)| target_named.class_by_name.get(new))
+				}) {
 				class_id_table[slot] = Some(new_id as u32);
 			}
 		}
@@ -520,7 +527,13 @@ impl<'a> SchemaMapper<'a> {
 		else {
 			return true;
 		};
-		let Some(&(source_class_i32, _)) = self.source_named.class_by_name.get(name) else {
+		let Some(&(source_class_i32, _)) = self.source_named.class_by_name.get(name).or_else(|| {
+			self.rules
+				.class_renames
+				.iter()
+				.find(|&&(_, new)| new == name)
+				.and_then(|&(old, _)| self.source_named.class_by_name.get(old))
+		}) else {
 			return true;
 		};
 		let Some(source_top_ser) = self
@@ -665,13 +678,13 @@ impl<'a> SchemaMapper<'a> {
 	}
 
 	fn build_plan(&mut self, source_class: u32, path: &Path) -> Result<FieldPlan> {
-		let Some(name) = self.source_named.classes_by_id.get(&(source_class as i32)) else {
+		let (Some(source_ser), Some(target_class)) = (
+			self.source_named.class_serializer.get(&(source_class as i32)),
+			self.map_class_opt(source_class),
+		) else {
 			return Ok(FieldPlan::Drop);
 		};
-		let (Some(source_ser), Some(&(target_class_i32, ref target_ser))) = (
-			self.source_named.class_serializer.get(&(source_class as i32)),
-			self.target_named.class_by_name.get(name),
-		) else {
+		let Some(target_ser) = self.target_named.class_serializer.get(&(target_class as i32)) else {
 			return Ok(FieldPlan::Drop);
 		};
 
@@ -682,7 +695,6 @@ impl<'a> SchemaMapper<'a> {
 		};
 
 		let target_path = Path::from_slice(&target_indices);
-		let target_class = target_class_i32 as u32;
 		match resolved {
 			ResolvedLeaf::SameEncoding => {
 				let is_resource_handle = self

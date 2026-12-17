@@ -64,6 +64,7 @@ pub const TARGET_PATCH: u32 = 14155;
 
 /// Schema changes from 14141 to 14155; also used by extract-ref to derive baseline defaults.
 pub const SCHEMA_RULES: SchemaRules = SchemaRules {
+	class_renames: &[],
 	renames: &[
 		("CEntityIdentity", "m_nameStringableIndex", "m_nameStringTableIndex"),
 		("CLightComponent", "m_nIndirectLight", "m_nBounceLight"),
