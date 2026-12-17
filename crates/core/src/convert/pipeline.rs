@@ -178,7 +178,7 @@ fn upgrade_inner<W: OutputWriter>(
 	};
 
 	let mut stage_14089 = match target_14089 {
-		Some(t) => Some(Port14089::new(t, &source_schema, &source_named, verify)?),
+		Some(t) => Some(Port14089::new(t, &source_schema, &source_named, patch_from, verify)?),
 		None => None,
 	};
 	let mut stage_14130 = if run_14130 {

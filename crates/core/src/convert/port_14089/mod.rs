@@ -1,5 +1,6 @@
 mod entity_patch;
 mod pawn_state;
+mod smoke_voxel;
 mod weapon_anim;
 
 use crate::assets::{self, Reference14089};
@@ -14,6 +15,7 @@ use crate::convert::port_14089::entity_patch::{
 	NativeExtras, OutputVerifier, RoundLifecycleTracker, patch_silenced_shot,
 };
 use crate::convert::port_14089::pawn_state::PawnVelocityTracker;
+use crate::convert::port_14089::smoke_voxel::SmokeVoxelTranscoder;
 use crate::convert::port_14089::weapon_anim::WeaponAnimTracker;
 use crate::convert::resource::{self, PawnAppearanceTracker};
 use crate::convert::schema_map::{NamedSchema, SchemaMapper, SchemaRules};
@@ -100,6 +102,7 @@ pub(crate) struct Port14089<'a> {
 	pawn_appearance: PawnAppearanceTracker<'a>,
 	native_extras: NativeExtras<'a>,
 	round_lifecycle: RoundLifecycleTracker<'a>,
+	smoke_voxel: SmokeVoxelTranscoder<'a>,
 	output_verifier: OutputVerifier<'a>,
 	verify: Verify,
 	source_classes: EntityClasses,
@@ -118,6 +121,7 @@ impl<'a> Port14089<'a> {
 		target: &'a TargetBundle,
 		source_schema: &'a Schema,
 		source_named: &'a NamedSchema,
+		source_patch: i32,
 		verify: Verify,
 	) -> Result<Self> {
 		let mapper = SchemaMapper::new(
@@ -152,6 +156,7 @@ impl<'a> Port14089<'a> {
 			pawn_appearance,
 			native_extras: NativeExtras::new(source_named, &target.named)?,
 			round_lifecycle: RoundLifecycleTracker::new(source_named, &target.schema, &target.named)?,
+			smoke_voxel: SmokeVoxelTranscoder::new(source_patch, &target.schema, &target.named)?,
 			output_verifier: OutputVerifier::new(
 				&target.schema,
 				&target.named,
@@ -372,6 +377,8 @@ impl<'a> Port14089<'a> {
 					self.native_extras.apply_to_entity(new_class, fields);
 					self.round_lifecycle
 						.apply_to_entity(new_class, fields, true, is_full_packet)?;
+					self.smoke_voxel
+						.apply_to_entity(entry.index, new_class, fields, true, is_full_packet)?;
 				}
 				Command::Update { fields, .. } => {
 					let old_class = live_source
@@ -383,6 +390,11 @@ impl<'a> Port14089<'a> {
 					self.native_extras.apply_to_entity(new_class, fields);
 					self.round_lifecycle
 						.apply_to_entity(new_class, fields, false, is_full_packet)?;
+					self.smoke_voxel
+						.apply_to_entity(entry.index, new_class, fields, false, is_full_packet)?;
+				}
+				Command::Delete => {
+					self.smoke_voxel.on_delete(entry.index, is_full_packet);
 				}
 				_ => {}
 			}
