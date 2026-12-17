@@ -1,4 +1,5 @@
 mod entity_patch;
+mod inferno;
 mod pawn_state;
 mod smoke_voxel;
 mod weapon_anim;
@@ -14,6 +15,7 @@ use crate::convert::pipeline::{Stage, StageAction, StreamFrame};
 use crate::convert::port_14089::entity_patch::{
 	NativeExtras, OutputVerifier, RoundLifecycleTracker, patch_silenced_shot,
 };
+use crate::convert::port_14089::inferno::InfernoPositionTracker;
 use crate::convert::port_14089::pawn_state::PawnVelocityTracker;
 use crate::convert::port_14089::smoke_voxel::SmokeVoxelTranscoder;
 use crate::convert::port_14089::weapon_anim::WeaponAnimTracker;
@@ -115,6 +117,7 @@ pub(crate) struct Port14089<'a> {
 	native_extras: NativeExtras<'a>,
 	round_lifecycle: RoundLifecycleTracker<'a>,
 	smoke_voxel: SmokeVoxelTranscoder<'a>,
+	inferno: InfernoPositionTracker<'a>,
 	output_verifier: OutputVerifier<'a>,
 	verify: Verify,
 	source_classes: EntityClasses,
@@ -170,6 +173,7 @@ impl<'a> Port14089<'a> {
 			native_extras: NativeExtras::new(source_named, &target.named)?,
 			round_lifecycle: RoundLifecycleTracker::new(source_named, &target.schema, &target.named)?,
 			smoke_voxel: SmokeVoxelTranscoder::new(source_patch, &target.schema, &target.named)?,
+			inferno: InfernoPositionTracker::new(source_schema, source_named, &target.schema, &target.named)?,
 			output_verifier: OutputVerifier::new(
 				&target.schema,
 				&target.named,
@@ -225,6 +229,8 @@ impl<'a> Port14089<'a> {
 			let (source_fields, _) = codec::decode_fields(self.source_schema, source_class, data)?;
 			let (target_class, mut target_fields) = self.mapper.map_fields(source_class, &source_fields)?;
 			self.native_extras.apply_to_baseline(target_class, &mut target_fields);
+			self.inferno
+				.apply_to_baseline(source_class, &source_fields, &mut target_fields)?;
 
 			let encoded = codec::encode_fields(&target_fields, None)?;
 			if self.verify == Verify::On {
@@ -248,6 +254,7 @@ impl<'a> Port14089<'a> {
 
 		if record_pawn_baseline && suffix.is_none() {
 			self.pawn_velocity.record_baseline(source_class, data)?;
+			self.inferno.record_baseline(source_class, data)?;
 			let target_class: u32 = std::str::from_utf8(&new_key)?.parse()?;
 			let (decoded, _) = codec::decode_fields(&self.target.schema, target_class, &new_data)?;
 			self.pawn_appearance.record_baseline(target_class, &decoded)?;
@@ -377,6 +384,7 @@ impl<'a> Port14089<'a> {
 			self.pawn_velocity
 				.observe_packet(&kept, live_source, self.server_tick)?
 		};
+		let inferno_updates = self.inferno.observe_packet(&kept, live_source, is_full_packet)?;
 
 		// 3. Map kept entity fields onto the 14089 schema and apply per-entity fixups in place.
 		let mut converted = kept;
@@ -420,6 +428,7 @@ impl<'a> Port14089<'a> {
 			self.pawn_velocity.inject_checkpoint_velocities(&mut converted);
 		}
 		self.pawn_velocity.inject_updates(&mut converted, &moved_pawns);
+		self.inferno.inject_updates(&mut converted, inferno_updates);
 
 		// 5. Drop synthesized updates targeting entities currently outside PVS.
 		if !is_full_packet {
