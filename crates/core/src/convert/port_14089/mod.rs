@@ -163,9 +163,21 @@ impl<'a> Port14089<'a> {
 				..Default::default()
 			},
 		);
+		// Pre-SH2 `CEnvLightProbeVolume` entities carry atlas offsets from older map compiles that sample wrong cells in newer map VPK lightprobe atlases;
+		// dropping them lets the client fall back to the map's current client-side probes.
+		let stale_light_probe = |class_id: u32, name: &str| {
+			name == "CEnvLightProbeVolume"
+				&& source_named
+					.find_path(class_id, &["m_Entity_hLightProbeTexture_SH2_DC"])
+					.is_none()
+		};
 		let dropped_classes: HashSet<u32> = source_named
 			.classes()
-			.filter(|&(class_id, name)| mapper.map_class_opt(class_id).is_none() || REMOVED_CLASSES.contains(&name))
+			.filter(|&(class_id, name)| {
+				mapper.map_class_opt(class_id).is_none()
+					|| REMOVED_CLASSES.contains(&name)
+					|| stale_light_probe(class_id, name)
+			})
 			.map(|(class_id, _)| class_id)
 			.collect();
 
