@@ -68,6 +68,7 @@ pub const SCHEMA_RULES: SchemaRules = SchemaRules {
 		("CEntityIdentity", "m_nameStringableIndex", "m_nameStringTableIndex"),
 		("CLightComponent", "m_nIndirectLight", "m_nBounceLight"),
 	],
+	prefix_renames: &[],
 	moves: &[
 		(
 			PAWN_CLASS_NAME,

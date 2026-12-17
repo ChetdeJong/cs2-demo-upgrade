@@ -2,6 +2,7 @@ use crate::codec::fieldtype;
 use crate::codec::{Decoder, FieldValue, Path, QfEncoder, QuantizedFloat, Schema, Value};
 use crate::convert::field_ops::{self, FieldEditor};
 use anyhow::{Context, Result, bail, ensure};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -320,6 +321,8 @@ pub const PAWN_CLASS_NAME: &str = "CCSPlayerPawn";
 pub struct SchemaRules {
 	/// Serializer-scoped renames: `(serializer_base, old_key, new_key)`, applied when `old_key` is absent in target.
 	pub renames: &'static [(&'static str, &'static str, &'static str)],
+	/// Serializer-scoped prefix renames: `(serializer_base, old_prefix, new_prefix)`, applied when `old_key` is absent in target.
+	pub prefix_renames: &'static [(&'static str, &'static str, &'static str)],
 	/// Serializer-scoped moves into nested pointer serializers: `(serializer_base, old_key, new_key_path)`.
 	pub moves: &'static [(&'static str, &'static str, &'static [&'static str])],
 	/// Post-walk top-level key copies preserving original slot if needed (pre-14089 light probe).
@@ -571,7 +574,7 @@ impl<'a> SchemaMapper<'a> {
 			};
 			let found = fields
 				.iter()
-				.find(|f| f.key == key || self.renamed_key(source_ser, &f.key) == Some(key));
+				.find(|f| f.key == key || self.renamed_key(source_ser, &f.key).as_deref() == Some(key));
 			let Some(field) = found else {
 				return true;
 			};
@@ -606,13 +609,19 @@ impl<'a> SchemaMapper<'a> {
 		None
 	}
 
-	fn renamed_key(&self, ser: &str, key: &str) -> Option<&'static str> {
+	fn renamed_key(&self, ser: &str, key: &str) -> Option<Cow<'static, str>> {
 		let base = serializer_base_name(ser);
-		self.rules
-			.renames
-			.iter()
-			.find(|&&(s, old, _)| s == base && old == key)
-			.map(|&(_, _, new)| new)
+		if let Some(&(_, _, new)) = self.rules.renames.iter().find(|&&(s, old, _)| s == base && old == key) {
+			return Some(Cow::Borrowed(new));
+		}
+		for &(s, old_prefix, new_prefix) in self.rules.prefix_renames {
+			if s == base
+				&& let Some(suffix) = key.strip_prefix(old_prefix)
+			{
+				return Some(Cow::Owned(format!("{new_prefix}{suffix}")));
+			}
+		}
+		None
 	}
 
 	fn moved_keys(&self, ser: &str, key: &str) -> Option<&'static [&'static str]> {
@@ -743,7 +752,7 @@ impl<'a> SchemaMapper<'a> {
 			.and_then(|idx_map| {
 				idx_map.get(&old_field.key).or_else(|| {
 					self.renamed_key(source_ser, &old_field.key)
-						.and_then(|k| idx_map.get(k))
+						.and_then(|k| idx_map.get(k.as_ref()))
 				})
 			})
 			.ok_or_else(|| format!("{}: {} removed", serializer_base_name(source_ser), old_field.key))?;

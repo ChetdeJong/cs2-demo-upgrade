@@ -33,8 +33,20 @@ const TARGET_PATCH: u32 = 14089;
 // Still declared in 14089's schema, but instantiating one crashes clients missing the old C4 panorama layout.
 const REMOVED_CLASSES: &[&str] = &["CInfoOffscreenPanoramaTexture"];
 
-// Top-level field renames between pre-14089 and 14089 schemas.
-const FIELD_RENAMES: &[(&str, &str)] = &[("m_Entity_hLightProbeTexture", "m_Entity_hLightProbeTexture_AmbientCube")];
+// Pre-1.39.9.0 env probe/cubemap classes lacked the `m_Entity_` prefix on their networked fields
+// (derived by diffing pre-1.39.9.0 and 14089 DEM_SendTables schemas).
+const PREFIX_RENAMES: &[(&str, &str, &str)] = &[
+	("CEnvCubemap", "m_", "m_Entity_"),
+	("CEnvCubemapBox", "m_", "m_Entity_"),
+	("CEnvLightProbeVolume", "m_", "m_Entity_"),
+	("CEnvCombinedLightProbeVolume", "m_", "m_Entity_"),
+];
+
+// Pre-14089 light probe texture field before it was split to `_AmbientCube`.
+const FIELD_RENAMES: &[(&str, &str)] = &[
+	("m_Entity_hLightProbeTexture", "m_Entity_hLightProbeTexture_AmbientCube"),
+	("m_hLightProbeTexture", "m_Entity_hLightProbeTexture_AmbientCube"),
+];
 
 #[derive(Default, Debug)]
 pub struct Report {
@@ -131,6 +143,7 @@ impl<'a> Port14089<'a> {
 			&target.named,
 			target.weapon_model_map.clone(),
 			SchemaRules {
+				prefix_renames: PREFIX_RENAMES,
 				top_level_copies: FIELD_RENAMES,
 				..Default::default()
 			},
